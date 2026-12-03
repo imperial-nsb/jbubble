@@ -15,13 +15,17 @@ statistics, track a running argmin, or build a dataset.
 
 Notes
 -----
-- `GridSweep` traces `fn` once, compiles `jax.vmap(fn)` ahead of time for
-  each device it uses, and evaluates fixed-size chunks of the grid
-  concurrently from a pool of worker threads. On CPU, up to 31 workers
+- `GridSweep` traces `fn` once, compiles one chunk program ahead of time
+  for each device it uses, and evaluates fixed-size chunks of the grid
+  concurrently from a pool of worker threads. By default, on CPU, a chunk
+  evaluates its points one after another with `jax.lax.map`; on GPU or
+  TPU, it evaluates them as one batch with `jax.vmap`. Up to 31 workers
   share the default CPU device, so you don't set `JAX_NUM_CPU_DEVICES` or
   `XLA_FLAGS` to run in parallel.
+- Values of parameters that you don't sweep can be traced arguments,
+  `fixed`, so a rerun with new values compiles nothing.
 - `fn` must be JAX-compatible: `GridSweep` calls it through `jax.jit` and
-  `jax.vmap`.
+  `jax.lax.map` or `jax.vmap`.
 - Results come back to the host as NumPy arrays, in grid order.
 - Grid order is row-major (the last axis varies fastest), matching the
   `numpy.unravel_index` conventions.
@@ -36,17 +40,21 @@ from jbubble.utils import GridSweep
 from jbubble.utils.presets import free_bubble
 
 
-def peak_ratio(R0, pressure):
-    eom, pulse = free_bubble(R0=R0, pressure=pressure)
+def peak_ratio(R0, pressure, freq):
+    eom, pulse = free_bubble(R0=R0, freq=freq, pressure=pressure)
     return run_simulation(eom, pulse).radius.max() / R0
 
 
 radii = jnp.linspace(1e-6, 5e-6, 20)
 pressures = jnp.array([50e3, 100e3, 200e3])
-gs = GridSweep(peak_ratio, {"R0": radii, "pressure": pressures})
+space = {"R0": radii, "pressure": pressures}
+gs = GridSweep(peak_ratio, space, fixed={"freq": 1e6})
 
 # full sweep: grid-shaped PyTree of NumPy arrays
 grid = gs.run()  # shape (20, 3)
+
+# the same sweep at 2 MHz, without compiling again
+grid_2MHz = gs.run(fixed={"freq": 2e6})
 
 # or stream batch by batch
 for params, outputs in gs.batches():
@@ -64,12 +72,12 @@ import warnings
 from collections import deque
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import SingleDeviceSharding
+from jax.sharding import make_single_device_sharding
 from tqdm import TqdmWarning
 
 # In a Jupyter kernel without ipywidgets, importing tqdm.auto warns that
@@ -97,11 +105,28 @@ _THREAD_NAME_PREFIX = "jbubble-gridsweep"
 # would add no parallelism anyway.
 _MAX_CHUNKS_PER_CPU_DEVICE = 31
 
+# Values of the `batching` argument.
+_BATCHING_MODES = ("auto", "map", "vmap")
+
 
 def _available_cores() -> int:
     """Return the number of CPU cores that this process may run on."""
-    # Honours the CPU affinity mask and the PYTHON_CPU_COUNT environment variable.
-    return os.process_cpu_count() or 1
+    # Python 3.13+: honours the CPU affinity mask and PYTHON_CPU_COUNT.
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if process_cpu_count is not None:
+        n = process_cpu_count()
+        if n:
+            return int(n)
+    # Python 3.12 on Linux: the CPU affinity mask.
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if sched_getaffinity is not None:
+        try:
+            n = len(sched_getaffinity(0))
+        except OSError:
+            n = 0
+        if n:
+            return n
+    return os.cpu_count() or 1
 
 
 def _resolve_devices(devices: int | Sequence[jax.Device] | None) -> list[jax.Device]:
@@ -200,21 +225,124 @@ def _resolve_devices_and_workers(
     return resolved, workers
 
 
+def _resolve_batching(batching: str, devices: Sequence[jax.Device]) -> str:
+    """Turn the `batching` argument into `"map"` or `"vmap"`.
+
+    `"auto"` gives `"map"` when every device is a CPU. There, with an
+    explicit solver, XLA compiles each loop of a `jax.lax.map` chunk into one
+    kernel, and those chunks usually outrun `jax.vmap` chunks: under
+    `jax.vmap`, the samples that a solve saves inside its loop become batched
+    scatters, and XLA's CPU backend doesn't compile a loop that contains a
+    scatter into one kernel. `"auto"` doesn't inspect `fn`, so it also gives
+    `"map"` for an implicit solver, whose loops call LAPACK and so never
+    compile into one kernel; the class docstring tells you to pass `"vmap"`
+    there. On a GPU or TPU, `"map"` would evaluate one point at a time, so
+    `"auto"` keeps `"vmap"`.
+    """
+    if batching not in _BATCHING_MODES:
+        raise ValueError(
+            f"batching must be 'auto', 'map', or 'vmap', got {batching!r}."
+        )
+    if batching == "auto":
+        return "map" if all(d.platform == "cpu" for d in devices) else "vmap"
+    return batching
+
+
+def _fixed_leaf(where: str, leaf: Any) -> np.ndarray:
+    """Return a private NumPy copy of one leaf of a fixed value.
+
+    The copy has the dtype that JAX would give the leaf, so a run can't see
+    later changes to the caller's array. `where` names the leaf in error
+    messages, such as `fixed['medium'].mu.val`.
+    """
+    array = np.asarray(leaf)
+    if not (
+        jnp.issubdtype(array.dtype, jnp.number)
+        or jnp.issubdtype(array.dtype, jnp.bool_)
+    ):
+        raise TypeError(
+            f"{where} must be a number or an array of numbers, got "
+            f"{type(leaf).__name__}. GridSweep passes fixed values to fn as "
+            "traced arguments; to pass anything else, close over it in fn."
+        )
+    return np.array(array, dtype=jax.dtypes.canonicalize_dtype(array.dtype))
+
+
+def _fixed_default(name: str, value: PyTree) -> PyTree:
+    """Return the default value of fixed parameter `name`, with read-only leaves."""
+    leaves, treedef = jax.tree_util.tree_flatten_with_path(value)
+    arrays = []
+    for path, leaf in leaves:
+        array = _fixed_leaf(f"fixed[{name!r}]{jax.tree_util.keystr(path)}", leaf)
+        array.flags.writeable = False
+        arrays.append(array)
+    return jax.tree.unflatten(treedef, arrays)
+
+
+def _fixed_like(name: str, value: PyTree, default: PyTree) -> PyTree:
+    """Convert a new value of fixed parameter `name` to match its default.
+
+    The compiled program takes the PyTree structure, shapes, and dtypes of
+    the default, so a value that matches them doesn't compile again. If the
+    default is a single number or array, any array-like value, such as a
+    list, stands for one array.
+    """
+    default_leaves, default_treedef = jax.tree.flatten(default)
+    if jax.tree_util.treedef_is_leaf(default_treedef):
+        leaves, treedef = [((), value)], default_treedef
+    else:
+        leaves, treedef = jax.tree_util.tree_flatten_with_path(value)
+    if treedef != default_treedef:
+        raise ValueError(
+            f"fixed[{name!r}] must keep the PyTree structure that GridSweep "
+            f"compiled, {default_treedef}, but got {treedef}. To change it, "
+            "create a new GridSweep."
+        )
+    arrays = []
+    for (path, leaf), compiled in zip(leaves, default_leaves, strict=True):
+        where = f"fixed[{name!r}]{jax.tree_util.keystr(path)}"
+        array = _fixed_leaf(where, leaf)
+        if array.shape != compiled.shape:
+            raise ValueError(
+                f"{where} must keep the shape that GridSweep compiled, "
+                f"{compiled.shape}, but got {array.shape}. To change it, "
+                "create a new GridSweep."
+            )
+        if array.dtype != compiled.dtype:
+            if not np.can_cast(array.dtype, compiled.dtype, casting="same_kind"):
+                raise TypeError(
+                    f"{where} has dtype {array.dtype}, which can't be cast to "
+                    f"{compiled.dtype}, the dtype that GridSweep compiled, "
+                    "without changing its kind. To pass values of another "
+                    "kind, give the default that kind when you create the "
+                    "GridSweep, such as 1.0 instead of 1 for a float."
+                )
+            array = array.astype(compiled.dtype)
+        arrays.append(array)
+    return jax.tree.unflatten(treedef, arrays)
+
+
 class GridSweep:
     """Batched, parallel sweep over a Cartesian product of named parameter axes.
 
-    `GridSweep` splits the grid into chunks of `per_worker` points and
-    evaluates `jax.vmap(fn)` on each chunk. It traces `fn` once, compiles one
-    executable per device ahead of time, and runs the chunks concurrently
-    from `workers` threads. Results come back to the host as NumPy arrays,
-    in grid order.
+    `GridSweep` splits the grid into chunks of `per_worker` consecutive
+    points, in grid order, and evaluates `fn` at every point of a chunk in
+    one compiled call: by default, one point after another with
+    `jax.lax.map` on CPU, or as one batch with `jax.vmap` on GPU or TPU.
+    It traces `fn` once, compiles one executable per device ahead of time,
+    and runs the chunks concurrently from `workers` threads. Parameters
+    that you don't sweep can be `fixed`: traced arguments that keep their
+    value at every grid point, and that you can change between runs
+    without compiling again. Results come back to the host as NumPy
+    arrays, in grid order.
 
     Parameters
     ----------
     fn : callable
-        `fn(**params) -> PyTree`. `GridSweep` calls it with scalar keyword
-        arguments, one per axis name, so it must be JAX-vmappable and
-        jit-able.
+        `fn(**params, **fixed) -> PyTree`. `GridSweep` calls it with
+        scalar keyword arguments, one per axis name, and with the fixed
+        values, so it must be traceable: `GridSweep` calls it through
+        `jax.jit` and `jax.lax.map` or `jax.vmap`.
     search_space : dict[str, jax.Array]
         `{param_name: 1-D array of values}`. The sweep covers the
         Cartesian product of all axes, in `sorted()` order of the names
@@ -249,6 +377,25 @@ class GridSweep:
         above 31 per device to that limit; see the parallelism note. The
         default follows the core count, so it also sets `per_worker`; see
         the reproducibility note. Default: `None`.
+    fixed : dict[str, PyTree], optional
+        Default values of parameters that you don't sweep,
+        `{param_name: value}`. `GridSweep` passes each one to `fn` as a
+        keyword argument, with the same value at every grid point. A value
+        is a PyTree of numbers and arrays, such as a float, an array, or an
+        Equinox module, and the compiled program takes it as a traced
+        argument, so [`run`][jbubble.utils.gridsweep.GridSweep.run] and
+        [`batches`][jbubble.utils.gridsweep.GridSweep.batches] can change
+        it without compiling again. A name can't be both swept and fixed.
+        Default: no fixed parameters.
+    batching : {"auto", "map", "vmap"}
+        How each chunk evaluates its points. `"map"` evaluates them one
+        after another with `jax.lax.map`, and `"vmap"` evaluates them as
+        one batch with `jax.vmap`; see the batching note. `"auto"` uses
+        `"map"` when every device is a CPU and `"vmap"` otherwise. To sweep
+        with an implicit solver on CPU, such as the `Kvaerno5` of
+        [`SolverConfig.stiff`][jbubble.solver.SolverConfig.stiff], pass
+        `"vmap"`, which is faster there; see the speed notes.
+        Default: `"auto"`.
 
     Attributes
     ----------
@@ -259,22 +406,28 @@ class GridSweep:
         Number of chunks evaluated at the same time. It's at most the
         number of chunks in the grid.
     per_worker : int
-        Number of grid points in each chunk, that is, in each call to the
-        compiled `jax.vmap(fn)`.
+        Number of grid points in each chunk, that is, in each call of the
+        compiled program.
     batch_size : int
         Number of grid points in each batch: `per_worker * workers`.
+    batching : str
+        How each chunk evaluates its points, `"map"` or `"vmap"`, with
+        `"auto"` resolved.
 
     Raises
     ------
     ValueError
         If `search_space` is empty or one of its axes isn't a non-empty
-        1-D array, if `batch_size` or `workers` is less than 1, if
-        `devices` asks for more devices than are available or repeats a
-        device, or if `workers` is less than the number of devices.
+        1-D array, if a name is in both `search_space` and `fixed`, if
+        `batch_size` or `workers` is less than 1, if `devices` asks for
+        more devices than are available or repeats a device, if `workers`
+        is less than the number of devices, or if `batching` isn't
+        `"auto"`, `"map"`, or `"vmap"`.
     TypeError
-        If `fn` isn't callable, a name in `search_space` isn't a string,
-        `batch_size` or `workers` isn't an integer, or `devices` has the
-        wrong type.
+        If `fn` isn't callable, a name in `search_space` or `fixed` isn't
+        a string, `fixed` isn't a mapping, a fixed value has a leaf that
+        isn't a number or an array, `batch_size` or `workers` isn't an
+        integer, or `devices` has the wrong type.
 
     Warns
     -----
@@ -295,26 +448,81 @@ class GridSweep:
       need. Below 32 workers, extra virtual CPU devices only add compiles.
       To leave cores free on a shared machine, or in a container whose CPU
       quota Python can't see, set `workers`.
-    - **Compilation.** Every call has the same shape, `per_worker` points,
-      so `fn` is traced once and compiled once per device, and a ragged
-      last chunk doesn't trigger a recompile. `GridSweep` pads that chunk
-      with copies of its last grid point, never with synthetic values
-      such as zeros, and drops the padding from the output.
+    - **Batching.** In `"map"` mode, a chunk evaluates its points one
+      after another inside one compiled loop. It costs the sum of its
+      points' costs, and each point gives the same bits as a single call,
+      `jax.jit(fn)(**point, **fixed)`, whatever the chunk size. XLA
+      doesn't promise this bitwise agreement, but jbubble's tests check
+      it. In `"vmap"` mode, a chunk evaluates its points as one batch. An
+      adaptive solver then steps the whole batch in lockstep, until its
+      slowest point finishes, and the batched program rounds differently
+      from a single call, so results differ from single solves by
+      rounding, which can grow past the solver tolerances near violent
+      collapses. On a GPU or TPU, `"auto"` uses `"vmap"`, because `"map"`
+      would evaluate one point at a time. jbubble's performance on GPUs
+      isn't characterised yet.
+    - **Speed on CPU with an explicit solver.** With an explicit solver,
+      such as the default `Dopri5`, jaxlib 0.12 and later compile each
+      loop of a `"map"` chunk into one kernel. Under `jax.vmap`, the
+      samples that a solve saves inside its loop become batched scatters,
+      and XLA doesn't compile a loop that contains a scatter into one
+      kernel. So `"map"` chunks usually outrun `"vmap"` chunks, most of
+      all when each solve saves many samples, such as the 1024 of the
+      default [`SaveSpec`][jbubble.solver.SaveSpec], and when the points
+      take different numbers of steps. When every point saves a few
+      samples and takes about the same number of steps, `"vmap"` chunks
+      can be faster: 1.4 to 1.8 times as fast on a near-uniform grid that
+      saves two samples per solve, in provisional measurements on an
+      Apple M4 Max.
+    - **Speed on CPU with an implicit solver.** An implicit solver, such
+      as the `Kvaerno5` of
+      [`SolverConfig.stiff`][jbubble.solver.SolverConfig.stiff], solves
+      linear systems with LAPACK at every step, and XLA doesn't compile a
+      loop that calls LAPACK into one kernel, in either mode. Each step
+      then runs as many small kernels, each dispatched separately: a
+      `"map"` chunk dispatches them once for each point, and a `"vmap"`
+      chunk once for all of its points. So to sweep with an implicit
+      solver, pass `batching="vmap"`. In provisional measurements on an
+      Apple M4 Max, `"map"` chunks of `Kvaerno5` solves reached only about
+      0.5 to 0.7 times the throughput of `"vmap"` chunks.
+    - **Fixed parameters.** A fixed value is an argument of the compiled
+      program, so a run with a new value reuses the program and costs only
+      the evaluations. If `fn` closes over a value instead, the value is a
+      constant of the program, and a new value needs a new `GridSweep`,
+      which traces and compiles `fn` again. XLA can fold a constant into
+      the program, so a closed-over value and the same value passed
+      through `fixed` can round differently. Near violent collapses, the
+      saved trajectories can then differ by more than the solver
+      tolerances, in either mode.
+    - **Compilation.** Every call has the same shapes, `per_worker` points
+      and the fixed shapes, so `fn` is traced once and compiled once per
+      device: neither a ragged last chunk nor new fixed values trigger a
+      recompile. `GridSweep` pads the ragged chunk with copies of its last
+      grid point, never with synthetic values such as zeros, and drops the
+      padding from the output. In `"map"` mode, each copy costs as much as
+      a real point.
     - **Load balancing.** Up to `2 * workers` chunks are in flight at a
       time, across batch boundaries, so a slow chunk holds up only its own
-      worker. Within a chunk, `jax.vmap` runs the solver loop until its
-      slowest point finishes, so a point that hits `max_steps` still
-      slows its whole chunk. Check `converged` in the results.
-    - **Reproducibility.** For a given `per_worker`, results don't depend
-      on `workers` or `devices`: a sweep is bitwise identical to a serial
-      sweep (`workers=1`) with the same `per_worker`. `per_worker` is
+      worker. In `"vmap"` mode, a point that hits `max_steps` slows its
+      whole chunk; in `"map"` mode, it costs only its own steps. Check
+      `converged` in the results. A `"map"` chunk takes as long as all of
+      its points together, so smaller chunks balance the load better
+      across workers; to get them, lower `batch_size`, which doesn't
+      change `"map"` results.
+    - **Reproducibility.** In `"map"` mode, results don't depend on
+      `per_worker`, `workers`, or `devices`. In `"vmap"` mode, for a given
+      `per_worker`, results don't depend on `workers` or `devices`: a
+      sweep is bitwise identical to a serial sweep (`workers=1`) with the
+      same `per_worker`. `per_worker` is
       `ceil(min(batch_size, total_points) / workers)`, so by default it
       depends on the core count and the grid size. A different chunk size
-      compiles a different program, which can shift saved trajectories
-      near violent collapses by more than the solver tolerances. To get
-      the same chunks on another machine, pass `workers` and `batch_size`
-      explicitly. A different CPU or JAX version can still change the
-      results slightly.
+      compiles a different `"vmap"` program, which can shift saved
+      trajectories near violent collapses by more than the solver
+      tolerances. To get the same `"vmap"` chunks on another machine,
+      pass `workers` and `batch_size` explicitly. `"auto"` follows the
+      device platform, so to get the same results on a CPU and a GPU,
+      pass `batching` too. A different CPU or JAX version can still
+      change the results slightly.
     - **Stopping early.** If you stop iterating over
       [`batches`][jbubble.utils.gridsweep.GridSweep.batches] early, for
       example with `break`, an exception, or Ctrl+C, `GridSweep` cancels
@@ -322,7 +530,9 @@ class GridSweep:
       finish.
     - **Memory.** Device memory holds at most `workers` chunks at a time,
       and host memory holds at most `2 * workers` finished chunks plus the
-      current batch.
+      current batch. A `"map"` chunk needs the working memory of one point
+      at a time, such as the checkpoints of a reverse-mode gradient, and a
+      `"vmap"` chunk needs it for all of its points at once.
     - **Thread safety.** Host callbacks inside `fn`, such as
       `jax.debug.callback` or `jax.debug.print`, can run at the same time
       from several threads, so they must be thread-safe. A host callback
@@ -382,6 +592,20 @@ class GridSweep:
     ```python
     grid = GridSweep(peak_ratio, search_space, workers=4).run()
     ```
+
+    To rerun the sweep at another frequency without compiling again, make
+    the frequency a fixed parameter:
+
+    ```python
+    def peak_ratio_at(R0, pressure, freq):
+        eom, pulse = free_bubble(R0=R0, freq=freq, pressure=pressure)
+        return run_simulation(eom, pulse).radius.max() / R0
+
+
+    sweep = GridSweep(peak_ratio_at, search_space, fixed={"freq": 1e6})
+    at_1MHz = sweep.run()
+    at_2MHz = sweep.run(fixed={"freq": 2e6})  # same compiled program
+    ```
     """
 
     def __init__(
@@ -392,6 +616,9 @@ class GridSweep:
         progress: bool = True,
         devices: int | Sequence[jax.Device] | None = None,
         workers: int | None = None,
+        *,
+        fixed: Mapping[str, PyTree] | None = None,
+        batching: Literal["auto", "map", "vmap"] = "auto",
     ) -> None:
         if not callable(fn):
             raise TypeError(f"fn must be callable, got {type(fn).__name__}.")
@@ -399,6 +626,21 @@ class GridSweep:
             raise ValueError("search_space must have at least one axis.")
         if not all(isinstance(k, str) for k in search_space):
             raise TypeError("search_space names must be strings.")
+        if fixed is None:
+            fixed = {}
+        elif not isinstance(fixed, Mapping):
+            raise TypeError(
+                f"fixed must be a mapping of names to values, got "
+                f"{type(fixed).__name__}."
+            )
+        if not all(isinstance(k, str) for k in fixed):
+            raise TypeError("fixed names must be strings.")
+        swept_and_fixed = sorted(set(search_space) & set(fixed))
+        if swept_and_fixed:
+            raise ValueError(
+                f"{swept_and_fixed} appear in both search_space and fixed: a "
+                "parameter is either swept or fixed."
+            )
         batch_size = operator.index(batch_size)
         if batch_size < 1:
             raise ValueError(f"batch_size must be at least 1, got {batch_size}.")
@@ -420,19 +662,21 @@ class GridSweep:
         self._host_axes = [np.asarray(a) for a in self._axes]
         self._sizes = [a.shape[0] for a in self._host_axes]
         self._N = math.prod(self._sizes)
+        # Host copies with read-only leaves. The `fixed` property hands out
+        # new containers around them, so the defaults can't change behind a
+        # run.
+        self._fixed = {name: _fixed_default(name, v) for name, v in fixed.items()}
 
         resolved, workers = _resolve_devices_and_workers(devices, workers)
+        self.batching = _resolve_batching(batching, resolved)
         self.per_worker = math.ceil(min(batch_size, self._N) / workers)
         self.workers = min(workers, math.ceil(self._N / self.per_worker))
         self.batch_size = self.per_worker * self.workers
         # Don't compile for devices that a small grid leaves idle.
         self.devices = resolved[: self.workers]
 
-        self._vmapped = jax.jit(jax.vmap(self._call))
+        self._jitted = jax.jit(self._evaluate_chunk)
         self._executables: dict[jax.Device, Any] = {}
-
-    def _call(self, params: dict[str, jax.Array]) -> PyTree:
-        return self.fn(**params)
 
     @property
     def grid_shape(self) -> tuple[int, ...]:
@@ -454,7 +698,65 @@ class GridSweep:
         """Parameter axes in sweep order, that is, `sorted()` order of the names."""
         return dict(zip(self._keys, self._axes, strict=True))
 
+    @property
+    def fixed(self) -> dict[str, PyTree]:
+        """Default values of the fixed parameters, with read-only NumPy leaves.
+
+        [`run`][jbubble.utils.gridsweep.GridSweep.run] and
+        [`batches`][jbubble.utils.gridsweep.GridSweep.batches] use them for
+        every name that their own `fixed` argument leaves out. Each access
+        returns new containers, such as dicts and lists, around the same
+        read-only leaves, so changing what it returns doesn't change the
+        sweep.
+        """
+        return {
+            name: jax.tree.map(lambda leaf: leaf, value)
+            for name, value in self._fixed.items()
+        }
+
     # ── internals ───────────────────────────────────────────────────────────
+
+    def _evaluate_chunk(
+        self, params: dict[str, jax.Array], fixed: dict[str, PyTree]
+    ) -> PyTree:
+        """Evaluate `fn` at every point of a chunk: the compiled program.
+
+        `params` holds one array of `per_worker` values per axis, and
+        `fixed` holds the fixed values, which every point shares.
+        """
+
+        def point(values: dict[str, jax.Array]) -> PyTree:
+            return self.fn(**values, **fixed)
+
+        if self.batching == "map":
+            return jax.lax.map(point, params)
+        return jax.vmap(point)(params)
+
+    def _fixed_values(self, fixed: Mapping[str, PyTree] | None) -> dict[str, PyTree]:
+        """Return the fixed values of one run: the defaults, updated by `fixed`."""
+        if fixed is None:
+            return self._fixed
+        if not isinstance(fixed, Mapping):
+            raise TypeError(
+                f"fixed must be a mapping of names to values, got "
+                f"{type(fixed).__name__}."
+            )
+        unknown = [name for name in fixed if name not in self._fixed]
+        if unknown:
+            has = (
+                f"fixes only {sorted(self._fixed)}"
+                if self._fixed
+                else "has no fixed parameters"
+            )
+            raise ValueError(
+                f"fixed names {unknown}, but this GridSweep {has}. To fix "
+                "another parameter, pass it in fixed when you create the "
+                "GridSweep."
+            )
+        values = dict(self._fixed)
+        for name, value in fixed.items():
+            values[name] = _fixed_like(name, value, self._fixed[name])
+        return values
 
     def _gather(self, flat: np.ndarray) -> dict[str, np.ndarray]:
         """Return the parameter values at the given flat grid indices."""
@@ -462,48 +764,62 @@ class GridSweep:
         return {k: self._host_axes[i][multi[i]] for i, k in enumerate(self._keys)}
 
     def _compile(self) -> None:
-        """Compile the vmapped `fn` for each device, one device at a time.
+        """Compile the chunk program for each device, one device at a time.
 
         Every lowering has the same abstract input shapes, so JAX traces
         `fn` only once. Compiling sequentially bounds the peak memory.
         """
+        fixed_leaves, fixed_treedef = jax.tree.flatten(self._fixed)
         for device in self.devices:
             if device in self._executables:
                 continue
-            sharding = SingleDeviceSharding(device)
-            spec = {
+            sharding = make_single_device_sharding(device)
+            params = {
                 k: jax.ShapeDtypeStruct((self.per_worker,), a.dtype, sharding=sharding)
                 for k, a in zip(self._keys, self._host_axes, strict=True)
             }
-            self._executables[device] = self._vmapped.lower(spec).compile()
+            fixed = jax.tree.unflatten(
+                fixed_treedef,
+                [
+                    jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sharding)
+                    for x in fixed_leaves
+                ],
+            )
+            self._executables[device] = self._jitted.lower(params, fixed).compile()
 
     def _chunk_size(self, c: int) -> int:
         """Return the number of real (unpadded) grid points in chunk `c`."""
         return min(self.per_worker, self._N - c * self.per_worker)
 
-    def _run_chunk(self, c: int, device: jax.Device) -> PyTree:
-        """Evaluate chunk `c` on `device` and return its outputs on the host."""
+    def _run_chunk(self, c: int, device: jax.Device, fixed: PyTree) -> PyTree:
+        """Evaluate chunk `c` on `device` and return its outputs on the host.
+
+        `fixed` holds the fixed values of the run, already on `device`.
+        """
         start = c * self.per_worker
         n = self._chunk_size(c)
         # Pad a ragged chunk with copies of its last real point: a synthetic
         # value, such as R0 = 0, could hit max_steps and stall the chunk.
         flat = np.minimum(np.arange(start, start + self.per_worker), start + n - 1)
         args = jax.device_put(self._gather(flat), device)
-        out = jax.device_get(self._executables[device](args))
+        out = jax.device_get(self._executables[device](args, fixed))
         return jax.tree.map(lambda x: x[:n], out)
 
-    def _chunks(self) -> Generator[PyTree]:
+    def _chunks(self, fixed: dict[str, PyTree]) -> Generator[PyTree]:
         """Yield the chunk outputs in grid order.
 
-        With more than one worker, a thread pool keeps up to `2 * workers`
-        chunks in flight, across batch boundaries. Closing the generator
-        cancels the chunks that haven't started and waits for the running
-        ones.
+        `fixed` holds the fixed values of the run, on the host. With more
+        than one worker, a thread pool keeps up to `2 * workers` chunks in
+        flight, across batch boundaries. Closing the generator cancels the
+        chunks that haven't started and waits for the running ones.
         """
         n_chunks = math.ceil(self._N / self.per_worker)
+        # Copy the fixed values to each device once per run, not per chunk.
+        on_device = {d: jax.device_put(fixed, d) for d in self.devices}
         if self.workers == 1:
+            device = self.devices[0]
             for c in range(n_chunks):
-                yield self._run_chunk(c, self.devices[0])
+                yield self._run_chunk(c, device, on_device[device])
             return
 
         # One token per worker, spread round-robin over the devices. A chunk
@@ -516,7 +832,7 @@ class GridSweep:
         def task(c: int) -> PyTree:
             device = tokens.get()
             try:
-                return self._run_chunk(c, device)
+                return self._run_chunk(c, device, on_device[device])
             finally:
                 tokens.put(device)
 
@@ -534,7 +850,7 @@ class GridSweep:
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
 
-    def _progress_chunks(self) -> Generator[PyTree]:
+    def _progress_chunks(self, fixed: dict[str, PyTree]) -> Generator[PyTree]:
         """Compile, then yield the chunk outputs while updating a progress bar."""
         compiled = all(d in self._executables for d in self.devices)
         desc = "Grid sweep" if compiled else "Grid sweep (compiling)"
@@ -544,7 +860,7 @@ class GridSweep:
             if not compiled:
                 self._compile()
                 bar.set_description_str("Grid sweep")
-            chunks = self._chunks()
+            chunks = self._chunks(fixed)
             try:
                 for c, out in enumerate(chunks):
                     bar.update(self._chunk_size(c))
@@ -554,28 +870,13 @@ class GridSweep:
                 # stops even where garbage collection is lazy.
                 chunks.close()
 
-    # ── public API ──────────────────────────────────────────────────────────
-
-    def batches(
-        self,
+    def _batches(
+        self, fixed: dict[str, PyTree]
     ) -> Generator[tuple[dict[str, np.ndarray], PyTree]]:
-        """Iterate lazily over the grid, one batch at a time.
-
-        The first iteration compiles `fn`. Batches arrive in grid order;
-        each has `batch_size` points except possibly the last.
-
-        Yields
-        ------
-        params : dict[str, numpy.ndarray]
-            Batch of parameter values: one array per axis name, with one
-            value per grid point in the batch.
-        outputs : PyTree
-            Corresponding outputs of `fn`, as NumPy arrays with a leading
-            batch axis.
-        """
+        """Yield the batches of `batches`, with the given fixed values."""
         buffer: list[PyTree] = []
         start = 0
-        chunks = self._progress_chunks()
+        chunks = self._progress_chunks(fixed)
         try:
             for out in chunks:
                 buffer.append(out)
@@ -588,8 +889,60 @@ class GridSweep:
         finally:
             chunks.close()
 
-    def run(self) -> PyTree:
+    # ── public API ──────────────────────────────────────────────────────────
+
+    def batches(
+        self, *, fixed: Mapping[str, PyTree] | None = None
+    ) -> Generator[tuple[dict[str, np.ndarray], PyTree]]:
+        """Iterate lazily over the grid, one batch at a time.
+
+        The first iteration compiles `fn`. Batches arrive in grid order;
+        each has `batch_size` points except possibly the last.
+
+        Parameters
+        ----------
+        fixed : dict[str, PyTree], optional
+            New values for some or all of the fixed parameters, for this
+            iteration only, as in
+            [`run`][jbubble.utils.gridsweep.GridSweep.run]. `batches`
+            checks them when you call it, before the first batch.
+            Default: the values that you passed to the constructor.
+
+        Yields
+        ------
+        params : dict[str, numpy.ndarray]
+            Batch of parameter values: one array per axis name, with one
+            value per grid point in the batch. The fixed values aren't
+            included.
+        outputs : PyTree
+            Corresponding outputs of `fn`, as NumPy arrays with a leading
+            batch axis.
+
+        Raises
+        ------
+        ValueError
+            If `fixed` names a parameter that the constructor didn't fix,
+            or a new value has another PyTree structure or shape.
+        TypeError
+            If `fixed` isn't a mapping, or a new value has a leaf that isn't
+            a number or an array, or whose dtype can't be cast to the
+            compiled one within its kind.
+        """
+        return self._batches(self._fixed_values(fixed))
+
+    def run(self, *, fixed: Mapping[str, PyTree] | None = None) -> PyTree:
         """Run the full sweep and return a grid-shaped PyTree.
+
+        Parameters
+        ----------
+        fixed : dict[str, PyTree], optional
+            New values for some or all of the fixed parameters, for this
+            run only. Names that you leave out keep their default values,
+            the [`fixed`][jbubble.utils.gridsweep.GridSweep.fixed]
+            attribute. A new value needs the PyTree structure and the
+            shapes of the default, so the run compiles nothing. `GridSweep`
+            casts it to the dtype of the default, such as an `int` to a
+            float. Default: the values that you passed to the constructor.
 
         Returns
         -------
@@ -599,13 +952,24 @@ class GridSweep:
             in `search_space` in `sorted()` order of the names (Unicode
             code-point order, so uppercase names sort before lowercase
             ones). The grid is row-major: the last axis varies fastest.
+
+        Raises
+        ------
+        ValueError
+            If `fixed` names a parameter that the constructor didn't fix,
+            or a new value has another PyTree structure or shape.
+        TypeError
+            If `fixed` isn't a mapping, or a new value has a leaf that isn't
+            a number or an array, or whose dtype can't be cast to the
+            compiled one within its kind, such as a float for an integer.
         """
+        values = self._fixed_values(fixed)
         # Fill preallocated arrays chunk by chunk, so the host never holds the
         # result twice.
         grid: list[np.ndarray] = []
         treedef = None
         start = 0
-        chunks = self._progress_chunks()
+        chunks = self._progress_chunks(values)
         try:
             for c, out in enumerate(chunks):
                 leaves, treedef = jax.tree.flatten(out)
