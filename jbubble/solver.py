@@ -90,9 +90,7 @@ class SaveSpec(eqx.Module):
     num_samples: int = eqx.field(default=1024, static=True)
     ts: jax.Array | None = eqx.field(default=None, kw_only=True)
 
-    def __init__(
-        self, num_samples: int = 1024, *, ts: ArrayLike | None = None
-    ) -> None:
+    def __init__(self, num_samples: int = 1024, *, ts: ArrayLike | None = None) -> None:
         if isinstance(num_samples, bool) or not isinstance(
             num_samples, (int, np.integer)
         ):
@@ -519,23 +517,27 @@ def solve_eom(
     end = pulse.t_end if t_max is None else t_max
     t1 = jnp.asarray(end, dtype=jnp.float64)
     concrete_t1 = _concrete(t1)
-    if concrete_t1 is not None:
-        if not np.isfinite(concrete_t1) or float(concrete_t1) < 0.0:
-            raise ValueError(
-                f"t_max must be finite and non-negative, got {float(concrete_t1)!r} s."
-            )
+    if concrete_t1 is not None and (
+        not np.isfinite(concrete_t1) or float(concrete_t1) < 0.0
+    ):
+        raise ValueError(
+            f"t_max must be finite and non-negative, got {float(concrete_t1)!r} s."
+        )
     if save_spec.ts is not None:
         concrete_ts = _concrete(save_spec.ts)
-        if concrete_ts is not None and concrete_t1 is not None:
-            if (
+        if (
+            concrete_ts is not None
+            and concrete_t1 is not None
+            and (
                 float(concrete_ts[0]) < 0.0
                 or float(concrete_ts[-1]) > float(concrete_t1)
-            ):
-                raise ValueError(
-                    "SaveSpec ts must lie within [0, t_max]: got "
-                    f"[{float(concrete_ts[0])!r}, {float(concrete_ts[-1])!r}] s "
-                    f"for t_max={float(concrete_t1)!r} s."
-                )
+            )
+        ):
+            raise ValueError(
+                "SaveSpec ts must lie within [0, t_max]: got "
+                f"[{float(concrete_ts[0])!r}, {float(concrete_ts[-1])!r}] s "
+                f"for t_max={float(concrete_t1)!r} s."
+            )
     saveat = save_spec.build(t0, t1)
 
     progress_meter = (

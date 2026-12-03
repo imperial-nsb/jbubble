@@ -134,9 +134,7 @@ class TestSaveSpec:
     def test_custom_ts_matches_linspace(self, simple_eom, sine_pulse):
         t_max = 4e-6
         ts = jnp.linspace(0.0, t_max, 64)
-        uniform = solve_eom(
-            simple_eom, sine_pulse, t_max=t_max, save_spec=SaveSpec(64)
-        )
+        uniform = solve_eom(simple_eom, sine_pulse, t_max=t_max, save_spec=SaveSpec(64))
         explicit = solve_eom(
             simple_eom, sine_pulse, t_max=t_max, save_spec=SaveSpec(ts=ts)
         )

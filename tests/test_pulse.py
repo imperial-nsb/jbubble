@@ -225,11 +225,17 @@ class TestSampledPulse:
         eps = 1e-14
         slope_scale = 2 * jnp.pi * 0.7e6 * 100e3
         max_lin_jump = max(
-            abs(float(dp_lin(jnp.asarray(t - eps))) - float(dp_lin(jnp.asarray(t + eps))))
+            abs(
+                float(dp_lin(jnp.asarray(t - eps)))
+                - float(dp_lin(jnp.asarray(t + eps)))
+            )
             for t in ts[1:-1]
         )
         max_cub_jump = max(
-            abs(float(dp_cub(jnp.asarray(t - eps))) - float(dp_cub(jnp.asarray(t + eps))))
+            abs(
+                float(dp_cub(jnp.asarray(t - eps)))
+                - float(dp_cub(jnp.asarray(t + eps)))
+            )
             for t in ts[1:-1]
         )
         assert max_lin_jump > 0.1 * slope_scale
@@ -241,9 +247,7 @@ class TestSampledPulse:
         ps = 100e3 * jnp.sin(2 * jnp.pi * 1e6 * ts)
 
         def loss(pressures):
-            pulse = SampledPulse.from_uniform(
-                pressures, dt=dt, interpolation="cubic"
-            )
+            pulse = SampledPulse.from_uniform(pressures, dt=dt, interpolation="cubic")
             eom, _ = free_bubble()
             res = run_simulation(
                 eom, pulse, save_spec=SaveSpec(num_samples=64), t_max=5e-6
