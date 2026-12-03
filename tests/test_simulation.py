@@ -162,3 +162,89 @@ class TestAdjoint:
         g_reverse = jax.jit(jax.grad(peak))(mu)
         assert bool(jnp.isfinite(g_forward)) and float(g_forward) < 0.0
         assert jnp.allclose(g_forward, g_reverse, rtol=1e-6)
+
+
+class TestSampleRadius:
+    def test_matches_nodes_at_zero_shift(self, simple_eom, sine_pulse):
+        res = run_simulation(
+            simple_eom, sine_pulse, save_spec=SaveSpec(128), t_max=4e-6
+        )
+        sampled = res.sample_radius(res.ts)
+        assert jnp.allclose(sampled, res.radius, rtol=1e-14, atol=0.0)
+
+    def test_pre_drive_fill_before(self, simple_eom, sine_pulse):
+        res = run_simulation(
+            simple_eom, sine_pulse, save_spec=SaveSpec(128), t_max=4e-6
+        )
+        t_obs = jnp.array([0.0, 0.25e-6, 0.5e-6, 2.0e-6])
+        sampled = res.sample_radius(t_obs, t_shift=0.6e-6)
+        assert float(sampled[0]) == pytest.approx(simple_eom.R0, rel=1e-14)
+        assert float(sampled[1]) == pytest.approx(simple_eom.R0, rel=1e-14)
+        assert float(sampled[2]) == pytest.approx(simple_eom.R0, rel=1e-14)
+        assert float(sampled[3]) == pytest.approx(
+            float(res.sample_radius(jnp.array(1.4e-6))), rel=1e-14
+        )
+        custom = res.sample_radius(t_obs[:2], t_shift=0.6e-6, fill_before=1.23e-6)
+        assert jnp.allclose(custom, jnp.full(2, 1.23e-6), rtol=1e-14)
+
+    def test_shift_derivative_matches_velocity_and_fd(self, simple_eom, sine_pulse):
+        res = run_simulation(
+            simple_eom, sine_pulse, save_spec=SaveSpec(512), t_max=4e-6
+        )
+        # Exact node derivative: d R(t_obs - tau) / d tau == -R_dot(t_obs - tau)
+        idx = jnp.array([50, 120, 250, 400])
+        grad_nodes = jax.jacfwd(lambda tau: res.sample_radius(res.ts[idx], tau))(
+            jnp.asarray(0.0)
+        )
+        assert jnp.allclose(grad_nodes, -res.radial_velocity[idx], rtol=1e-12)
+
+        # Midpoint central finite difference at non-zero t_shift
+        t_mid = 0.5 * (res.ts[200] + res.ts[201]) + 0.3e-6
+        tau0 = jnp.asarray(0.3e-6)
+        eps = 1e-12
+        d_ad = float(jax.grad(lambda tau: res.sample_radius(t_mid, tau))(tau0))
+        d_fd = float(
+            (
+                res.sample_radius(t_mid, tau0 + eps)
+                - res.sample_radius(t_mid, tau0 - eps)
+            )
+            / (2.0 * eps)
+        )
+        assert d_ad == pytest.approx(d_fd, rel=1e-5)
+
+    def test_jit_vmap_and_forward_mode(self, simple_eom, sine_pulse):
+        t_obs = jnp.linspace(0.5e-6, 4.0e-6, 50)
+
+        def forward(tau, adjoint):
+            res = run_simulation(
+                simple_eom,
+                sine_pulse,
+                save_spec=SaveSpec(256),
+                t_max=4e-6,
+                adjoint=adjoint,
+            )
+            return res.sample_radius(t_obs, t_shift=tau)
+
+        taus = jnp.array([0.1e-6, 0.25e-6])
+        jac_fwd = jax.jit(
+            jax.vmap(
+                lambda tau: jax.jacfwd(lambda t: forward(t, diffrax.ForwardMode()))(tau)
+            )
+        )(taus)
+        jac_rev = jax.jit(
+            jax.vmap(
+                lambda tau: jax.jacrev(
+                    lambda t: forward(t, diffrax.RecursiveCheckpointAdjoint())
+                )(tau)
+            )
+        )(taus)
+        assert jnp.all(jnp.isfinite(jac_fwd))
+        assert jnp.allclose(jac_fwd, jac_rev, rtol=1e-12, atol=0.0)
+
+    def test_rejects_non_uniform_ts(self, simple_eom, sine_pulse):
+        ts = jnp.array([0.0, 0.2e-6, 1.0e-6, 3.0e-6])
+        res = run_simulation(
+            simple_eom, sine_pulse, save_spec=SaveSpec(ts=ts), t_max=3e-6
+        )
+        with pytest.raises(ValueError, match="uniformly spaced"):
+            res.sample_radius(jnp.array([0.5e-6]))

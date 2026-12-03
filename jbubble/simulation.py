@@ -9,12 +9,14 @@ import diffrax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.core import Tracer
 from jax.typing import ArrayLike
 
 from .bubble.eom import EquationOfMotion
 from .bubble.state import BubbleState
 from .pulse import Pulse
+from .pulse.base import _concrete
 from .solver import SaveSpec, SolverConfig, solve_eom
 
 __all__ = ["SimulationResult", "run_simulation"]
@@ -68,6 +70,101 @@ class SimulationResult(eqx.Module):
     def radial_acceleration(self) -> jax.Array:
         r"""Bubble wall acceleration $\ddot{R}(t)$ [m/s²], from the equation of motion."""
         return self.state_dot.R_dot
+
+    def sample_radius(
+        self,
+        t_obs: ArrayLike,
+        t_shift: ArrayLike = 0.0,
+        *,
+        fill_before: ArrayLike | None = None,
+    ) -> jax.Array:
+        r"""Sample the radius $R(t_\text{obs} - t_\text{shift})$ via $C^1$ cubic Hermite interpolation.
+
+        Evaluates a uniformly saved trajectory at arbitrary observation times
+        shifted by `t_shift`, using both `radius` and `radial_velocity` on
+        each grid interval so the interpolant is $C^1$ and
+        $\partial R / \partial t_\text{shift} = -\dot{R}$. Query times before
+        `ts[0]` return `fill_before` (defaulting to the equilibrium radius
+        `state.R0[0]`).
+
+        Decoupling `t_shift` from the ODE solve clock keeps adaptive solver
+        steps fixed and avoids differentiating through solver save times.
+
+        Parameters
+        ----------
+        t_obs : ArrayLike
+            Observation timestamps [s]. Any shape.
+        t_shift : ArrayLike, optional
+            Observation delay $t_\text{shift}$ [s] in the convention
+            $t_\text{obs} = t_\text{drive} + t_\text{shift}$, so positive
+            `t_shift` delays the simulated waveform relative to `t_obs`.
+            Default: `0.0`.
+        fill_before : ArrayLike, optional
+            Radius returned when $t_\text{obs} - t_\text{shift} < \text{ts}[0]$
+            [m]. Default: `self.state.R0[0]`.
+
+        Returns
+        -------
+        jax.Array
+            Interpolated radius [m] with the broadcast shape of `t_obs` and
+            `t_shift`.
+
+        Raises
+        ------
+        ValueError
+            If the simulation has fewer than two samples or concrete `ts` are
+            not strictly increasing and uniformly spaced (use
+            `SaveSpec(num_samples=...)`).
+        """
+        R = self.radius
+        R_dot = self.radial_velocity
+        m = R.shape[0]
+        if m < 2:
+            raise ValueError(
+                f"sample_radius requires at least 2 saved samples, got {m}."
+            )
+        concrete_ts = _concrete(self.ts)
+        if concrete_ts is not None:
+            dts = np.diff(concrete_ts)
+            if not (
+                np.all(np.isfinite(concrete_ts))
+                and np.all(dts > 0.0)
+                and np.allclose(dts, dts[0], rtol=1e-5, atol=0.0)
+            ):
+                raise ValueError(
+                    "sample_radius requires a strictly increasing, uniformly "
+                    "spaced SimulationResult (from SaveSpec(num_samples=...))."
+                )
+
+        t0 = self.ts[0]
+        span = self.ts[-1] - t0
+        h = span / (m - 1)
+        t_query = jnp.asarray(t_obs, dtype=self.ts.dtype) - jnp.asarray(
+            t_shift, dtype=self.ts.dtype
+        )
+        s = jnp.clip(t_query - t0, 0.0, span) / h
+        i = jnp.clip(
+            jnp.floor(jax.lax.stop_gradient(s)).astype(jnp.int32), 0, m - 2
+        )
+        u = s - i
+        u2 = u * u
+        u3 = u2 * u
+        h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+        h10 = u3 - 2.0 * u2 + u
+        h01 = -2.0 * u3 + 3.0 * u2
+        h11 = u3 - u2
+        r = (
+            h00 * R[i]
+            + h10 * h * R_dot[i]
+            + h01 * R[i + 1]
+            + h11 * h * R_dot[i + 1]
+        )
+        before = (
+            self.state.R0[0]
+            if fill_before is None
+            else jnp.asarray(fill_before, dtype=R.dtype)
+        )
+        return jnp.where(t_query < t0, before, r)
 
 
 def _simulate(
