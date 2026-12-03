@@ -116,15 +116,150 @@ class TestSaveSpec:
     def test_default_num_samples(self):
         spec = SaveSpec()
         assert spec.num_samples == 1024
+        assert spec.ts is None
 
     def test_custom_num_samples(self):
         spec = SaveSpec(num_samples=500)
         assert spec.num_samples == 500
 
+    def test_numpy_integer_num_samples(self):
+        spec = SaveSpec(np.int64(32))
+        assert isinstance(spec.num_samples, int) and spec.num_samples == 32
+
     def test_build(self):
         spec = SaveSpec(num_samples=100)
         saveat = spec.build(jnp.asarray(0.0), jnp.asarray(10e-6))
         assert isinstance(saveat, diffrax.SaveAt)
+
+    def test_custom_ts_matches_linspace(self, simple_eom, sine_pulse):
+        t_max = 4e-6
+        ts = jnp.linspace(0.0, t_max, 64)
+        uniform = solve_eom(simple_eom, sine_pulse, t_max=t_max, save_spec=SaveSpec(64))
+        explicit = solve_eom(
+            simple_eom, sine_pulse, t_max=t_max, save_spec=SaveSpec(ts=ts)
+        )
+        np.testing.assert_allclose(explicit.ts, uniform.ts, rtol=1e-15, atol=0)
+        np.testing.assert_allclose(explicit.ys.R, uniform.ys.R, rtol=1e-13, atol=0)
+
+    def test_nonuniform_ts_and_float32_promotion(self, simple_eom, sine_pulse):
+        frames = np.array([0.1e-6, 0.45e-6, 1.2e-6, 2.9e-6], dtype=np.float32)
+        spec = SaveSpec(ts=frames)
+        assert spec.ts is not None
+        assert spec.ts.dtype == jnp.float64
+        res = run_simulation(
+            simple_eom,
+            sine_pulse,
+            t_max=np.float32(3e-6),
+            save_spec=spec,
+        )
+        assert bool(res.converged)
+        assert res.ts.dtype == jnp.float64
+        np.testing.assert_allclose(res.ts, np.asarray(frames, dtype=np.float64))
+
+    def test_ts_jit_vmap_and_grad(self, simple_eom, sine_pulse):
+        @jax.jit
+        def solve_at(ts):
+            return solve_eom(
+                simple_eom,
+                sine_pulse,
+                t_max=4e-6,
+                save_spec=SaveSpec(ts=ts),
+                config=_TIGHT,
+            ).ys.R
+
+        ts1 = jnp.array([0.5e-6, 1.0e-6, 2.5e-6])
+        ts2 = jnp.array([0.6e-6, 1.4e-6, 3.0e-6])
+        assert solve_at(ts1).shape == (3,)
+        assert solve_at(ts2).shape == (3,)
+
+        # Grad w.r.t. save times matches central FD and R_dot at tight tolerances
+        def total_r(ts):
+            return jnp.sum(solve_at(ts))
+
+        got_grad = jax.grad(total_r)(ts1)
+        h = 1e-10
+        fd = np.array(
+            [
+                (
+                    float(total_r(ts1.at[i].set(ts1[i] + h)))
+                    - float(total_r(ts1.at[i].set(ts1[i] - h)))
+                )
+                / (2 * h)
+                for i in range(3)
+            ]
+        )
+        np.testing.assert_allclose(got_grad, fd, rtol=1e-6)
+        want_r_dot = solve_eom(
+            simple_eom,
+            sine_pulse,
+            t_max=4e-6,
+            save_spec=SaveSpec(ts=ts1),
+            config=_TIGHT,
+        ).ys.R_dot
+        np.testing.assert_allclose(got_grad, want_r_dot, rtol=1e-5)
+
+        batched = jax.vmap(solve_at)(jnp.stack([ts1, ts2]))
+        assert batched.shape == (2, 3)
+
+    def test_custom_subclass_override(self, simple_eom, sine_pulse):
+        class EndpointSaveSpec(SaveSpec):
+            def build(self, t0, t1):
+                del t0
+                return diffrax.SaveAt(ts=jnp.array([t1]))
+
+        sol = solve_eom(
+            simple_eom, sine_pulse, t_max=2e-6, save_spec=EndpointSaveSpec()
+        )
+        assert sol.ts.shape == (1,)
+
+    @pytest.mark.parametrize(
+        ("arg", "exc"),
+        [
+            (True, TypeError),
+            (1.5, TypeError),
+            (np.array([0.0, 1e-6]), TypeError),
+            (0, ValueError),
+            (-5, ValueError),
+        ],
+    )
+    def test_invalid_num_samples_raises(self, arg, exc):
+        with pytest.raises(exc):
+            SaveSpec(arg)
+
+    @pytest.mark.parametrize(
+        "bad_ts",
+        [
+            [],
+            [[0.0, 1e-6]],
+            [0.0, np.nan],
+            [2e-6, 1e-6],
+        ],
+    )
+    def test_invalid_ts_raises(self, bad_ts):
+        with pytest.raises(ValueError):
+            SaveSpec(ts=bad_ts)
+
+    def test_solve_eom_validation(self, simple_eom, sine_pulse):
+        with pytest.raises(TypeError):
+            solve_eom(simple_eom, sine_pulse, save_spec="bad")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            solve_eom(simple_eom, sine_pulse, config="bad")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            solve_eom(simple_eom, sine_pulse, t_max=-1e-6)
+        with pytest.raises(ValueError):
+            solve_eom(
+                simple_eom,
+                sine_pulse,
+                t_max=2e-6,
+                save_spec=SaveSpec(ts=jnp.array([0.0, 3e-6])),
+            )
+        with pytest.raises(ValueError):
+            solve_eom(
+                simple_eom,
+                sine_pulse,
+                t_max=2e-6,
+                save_spec=SaveSpec(ts=jnp.array([-1e-7, 1e-6])),
+            )
 
 
 class TestSolverConfig:

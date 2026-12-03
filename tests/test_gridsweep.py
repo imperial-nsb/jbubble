@@ -11,12 +11,15 @@ shuts down the thread pool.
 """
 
 import collections
+import contextlib
+import functools
 import json
 import math
 import os
 import subprocess
 import sys
 import threading
+import types
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 
@@ -32,7 +35,7 @@ from jbubble.bubble.medium import NewtonianMedium
 from jbubble.bubble.shell import NoShell
 from jbubble.pulse import ToneBurst
 from jbubble.pulse.shapes import Sine
-from jbubble.utils.gridsweep import GridSweep
+from jbubble.utils.gridsweep import GridSweep, _resolve_batching
 
 pytestmark = pytest.mark.timeout(300, method="thread")
 
@@ -61,7 +64,7 @@ def _sweep_threads_alive() -> list[threading.Thread]:
     return [t for t in threading.enumerate() if t.name.startswith(THREAD_PREFIX)]
 
 
-def _keller_miksis(R0, pressure):
+def _keller_miksis(R0, pressure, freq=1e6):
     eom = KellerMiksis(
         gas=PolytropicGas(gamma=1.4),
         shell=NoShell(sigma=0.072),
@@ -69,7 +72,7 @@ def _keller_miksis(R0, pressure):
         R0=R0,
         P_amb=101325.0,
     )
-    pulse = ToneBurst(freq=1e6, pressure=pressure, shape=Sine(), cycle_num=5)
+    pulse = ToneBurst(freq=freq, pressure=pressure, shape=Sine(), cycle_num=5)
     return eom, pulse
 
 
@@ -87,6 +90,81 @@ def _decay_kvaerno5(k):
         saveat=diffrax.SaveAt(t1=True),
     )
     return sol.ys[-1]
+
+
+# Events that jax.monitoring records for each trace, lowering, and XLA compile.
+_COMPILE_EVENTS = {
+    "/jax/core/compile/jaxpr_trace_duration": "traces",
+    "/jax/core/compile/jaxpr_to_mlir_module_duration": "lowerings",
+    "/jax/core/compile/backend_compile_duration": "compiles",
+}
+_compile_events: collections.Counter = collections.Counter()
+
+
+def _record_compile_event(event, duration_secs, **kwargs):
+    if event in _COMPILE_EVENTS:
+        _compile_events[_COMPILE_EVENTS[event]] += 1
+
+
+# Registered once per process, so the hook works with every supported JAX
+# release, with or without a way to unregister it.
+jax.monitoring.register_event_duration_secs_listener(_record_compile_event)
+
+
+@contextlib.contextmanager
+def _count_compiles():
+    """Count the traces, lowerings, and XLA compiles that run inside the block."""
+    before = collections.Counter(_compile_events)
+    counts: collections.Counter = collections.Counter()
+    try:
+        yield counts
+    finally:
+        counts.update(_compile_events - before)
+
+
+def _affine(x, y, a, b):
+    return a * x + b * y
+
+
+def _affine_grid(a, b):
+    xx, yy = np.meshgrid(np.arange(5.0), np.arange(3.0), indexing="ij")
+    return a * xx + b * yy
+
+
+# A heterogeneous Keller-Miksis grid, from small oscillations of a 5 µm
+# bubble to violent collapses of a 1 µm bubble at 600 kPa.
+KM_SPACE = {
+    "R0": jnp.linspace(1e-6, 5e-6, 3),
+    "pressure": jnp.geomspace(20e3, 600e3, 4),
+}
+
+
+def _km_trajectory(R0, pressure, freq):
+    eom, pulse = _keller_miksis(R0, pressure, freq)
+    result = run_simulation(eom, pulse, save_spec=SaveSpec(32))
+    return {"R": result.radius, "ok": result.converged}
+
+
+_km_single = jax.jit(_km_trajectory)
+
+
+@functools.cache
+def _km_single_solves(freq: float) -> dict:
+    """Solve every point of `KM_SPACE` on its own, with `jax.jit(_km_trajectory)`.
+
+    The arguments have the dtypes that `GridSweep` passes: float64 NumPy
+    scalars for the axes and a float64 array for the fixed frequency.
+    """
+    R0s, pressures = np.asarray(KM_SPACE["R0"]), np.asarray(KM_SPACE["pressure"])
+    solves = [
+        jax.device_get(_km_single(R0=R0, pressure=p, freq=np.asarray(freq)))
+        for R0 in R0s
+        for p in pressures
+    ]
+    shape = (len(R0s), len(pressures))
+    return jax.tree.map(
+        lambda *xs: np.stack(xs).reshape(*shape, *np.shape(xs[0])), *solves
+    )
 
 
 # ── grid geometry ───────────────────────────────────────────────────────────
@@ -151,10 +229,18 @@ class TestGridGeometry:
 # ── values, order, and output types ─────────────────────────────────────────
 
 
+@pytest.mark.parametrize("batching", ["map", "vmap"])
 @pytest.mark.parametrize("workers", [1, 2, 3, 16])
 @pytest.mark.parametrize("batch_size", [1, 4, 7, 512])
-def test_run_returns_grid_in_row_major_order(workers, batch_size):
-    gs = GridSweep(_toy, SS, batch_size=batch_size, progress=False, workers=workers)
+def test_run_returns_grid_in_row_major_order(workers, batch_size, batching):
+    gs = GridSweep(
+        _toy,
+        SS,
+        batch_size=batch_size,
+        progress=False,
+        workers=workers,
+        batching=batching,
+    )
     _assert_toy_grid(gs.run())
 
 
@@ -165,32 +251,40 @@ def test_run_returns_host_numpy_arrays():
         assert leaf.flags.writeable
 
 
-def test_vector_output_keeps_trailing_axes():
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_vector_output_keeps_trailing_axes(batching):
     gs = GridSweep(
         lambda x: jnp.array([x, x**2]),
         {"x": jnp.arange(1.0, 4.0)},
         progress=False,
         workers=2,
+        batching=batching,
     )
     out = gs.run()
     assert out.shape == (3, 2)
     np.testing.assert_array_equal(out[1], [2.0, 4.0])
 
 
-def test_pytree_output_with_none_leaf():
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_pytree_output_with_none_leaf(batching):
     gs = GridSweep(
         lambda x: {"a": x, "b": None, "c": (x, 2 * x)},
         {"x": jnp.arange(4.0)},
         progress=False,
         workers=3,
+        batching=batching,
     )
     out = gs.run()
     assert out["b"] is None
     np.testing.assert_array_equal(out["c"][1], [0.0, 2.0, 4.0, 6.0])
 
 
-def test_integer_axis_keeps_its_dtype():
-    out = GridSweep(lambda n: n * 2, {"n": jnp.arange(5)}, progress=False).run()
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_integer_axis_keeps_its_dtype(batching):
+    gs = GridSweep(
+        lambda n: n * 2, {"n": jnp.arange(5)}, progress=False, batching=batching
+    )
+    out = gs.run()
     assert np.issubdtype(out.dtype, np.integer)
     np.testing.assert_array_equal(out, [0, 2, 4, 6, 8])
 
@@ -215,8 +309,9 @@ def test_batches_cover_grid_once_in_order(workers):
 # ── compilation and padding ─────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("batching", ["map", "vmap"])
 @pytest.mark.parametrize("workers", [1, 4])
-def test_fn_is_traced_once_despite_ragged_last_chunk(workers):
+def test_fn_is_traced_once_despite_ragged_last_chunk(workers, batching):
     traces = []
 
     def fn(x):
@@ -224,7 +319,12 @@ def test_fn_is_traced_once_despite_ragged_last_chunk(workers):
         return x**2
 
     gs = GridSweep(
-        fn, {"x": jnp.arange(10.0)}, batch_size=4, progress=False, workers=workers
+        fn,
+        {"x": jnp.arange(10.0)},
+        batch_size=4,
+        progress=False,
+        workers=workers,
+        batching=batching,
     )
     gs.run()
     gs.run()
@@ -232,7 +332,8 @@ def test_fn_is_traced_once_despite_ragged_last_chunk(workers):
     assert len(traces) == 1
 
 
-def test_ragged_last_chunk_is_padded_with_its_last_point():
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_ragged_last_chunk_is_padded_with_its_last_point(batching):
     evaluated = []
 
     def record(x):
@@ -243,7 +344,12 @@ def test_ragged_last_chunk_is_padded_with_its_last_point():
         return x
 
     gs = GridSweep(
-        fn, {"x": jnp.arange(1.0, 11.0)}, batch_size=4, progress=False, workers=1
+        fn,
+        {"x": jnp.arange(1.0, 11.0)},
+        batch_size=4,
+        progress=False,
+        workers=1,
+        batching=batching,
     )
     out = gs.run()
     jax.effects_barrier()
@@ -251,6 +357,294 @@ def test_ragged_last_chunk_is_padded_with_its_last_point():
     # Chunks [1-4], [5-8], [9, 10, 10, 10]: padding repeats the last point.
     expected = {float(v): 1 for v in range(1, 10)} | {10.0: 3}
     assert collections.Counter(evaluated) == expected
+
+
+# ── batching: lax.map or vmap chunks ────────────────────────────────────────
+
+
+def test_auto_batching_follows_the_device_platform():
+    cpu, gpu, tpu = (types.SimpleNamespace(platform=p) for p in ("cpu", "gpu", "tpu"))
+    assert _resolve_batching("auto", [cpu]) == "map"
+    assert _resolve_batching("auto", [cpu, cpu]) == "map"
+    assert _resolve_batching("auto", [gpu]) == "vmap"
+    assert _resolve_batching("auto", [tpu]) == "vmap"
+    assert _resolve_batching("auto", [cpu, gpu]) == "vmap"
+    assert _resolve_batching("map", [gpu]) == "map"
+    assert _resolve_batching("vmap", [cpu]) == "vmap"
+
+
+@cpu_only
+def test_default_batching_on_cpu_is_map():
+    assert GridSweep(_toy, SS).batching == "map"
+    assert GridSweep(_toy, SS, batching="vmap").batching == "vmap"
+
+
+@pytest.mark.parametrize(("batching", "loops"), [("map", True), ("vmap", False)])
+def test_map_chunks_loop_over_points_and_vmap_chunks_batch_them(batching, loops):
+    gs = GridSweep(_toy, SS, batch_size=4, progress=False, batching=batching)
+    params = {k: jnp.zeros(gs.per_worker) for k in SS}
+    jaxpr = jax.make_jaxpr(gs._evaluate_chunk)(params, {})
+    assert any(e.primitive.name == "scan" for e in jaxpr.eqns) is loops
+
+
+@pytest.mark.parametrize(("batch_size", "workers"), [(1, 1), (10, 2), (12, 1)])
+def test_map_chunks_equal_single_solves_bitwise(batch_size, workers):
+    # Chunks of 1, 5 (with a padded last chunk), and all 12 points.
+    gs = GridSweep(
+        _km_trajectory,
+        KM_SPACE,
+        batch_size=batch_size,
+        progress=False,
+        workers=workers,
+        fixed={"freq": 1e6},
+        batching="map",
+    )
+    out = gs.run()
+    single = _km_single_solves(1e6)
+    assert out["ok"].all()
+    for k in single:
+        np.testing.assert_array_equal(out[k], single[k])
+
+
+def test_vmap_chunks_match_single_solves_up_to_rounding():
+    gs = GridSweep(
+        _km_trajectory,
+        KM_SPACE,
+        batch_size=12,
+        progress=False,
+        workers=1,
+        fixed={"freq": 1e6},
+        batching="vmap",
+    )
+    out = gs.run()
+    single = _km_single_solves(1e6)
+    assert out["ok"].all()
+    # The batched program rounds differently from a single solve.
+    np.testing.assert_allclose(out["R"], single["R"], rtol=1e-6)
+
+
+# ── fixed parameters ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+@pytest.mark.parametrize("workers", [1, 3])
+def test_fixed_values_reach_every_point(workers, batching):
+    gs = GridSweep(
+        _affine,
+        SS,
+        batch_size=4,
+        progress=False,
+        workers=workers,
+        fixed={"a": 2.0, "b": -3.0},
+        batching=batching,
+    )
+    np.testing.assert_array_equal(gs.run(), _affine_grid(2.0, -3.0))
+
+
+def test_run_and_batches_override_fixed_values_for_one_run():
+    gs = GridSweep(
+        _affine,
+        SS,
+        batch_size=4,
+        progress=False,
+        workers=2,
+        fixed={"a": 2.0, "b": -3.0},
+    )
+    # Names that the override leaves out keep their defaults.
+    np.testing.assert_array_equal(gs.run(fixed={"a": 5.0}), _affine_grid(5.0, -3.0))
+    np.testing.assert_array_equal(gs.run(), _affine_grid(2.0, -3.0))
+    n_points = 0
+    for params, out in gs.batches(fixed={"b": 0.5}):
+        np.testing.assert_array_equal(out, 2.0 * params["x"] + 0.5 * params["y"])
+        n_points += len(out)
+    assert n_points == gs.total_points
+
+
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_rerun_with_new_fixed_values_compiles_nothing(batching):
+    traces = []
+
+    def fn(x, y, a, b):
+        traces.append(1)  # runs at trace time only
+        return a * x + b * y
+
+    gs = GridSweep(
+        fn,
+        SS,
+        batch_size=4,
+        progress=False,
+        workers=2,
+        fixed={"a": 2.0, "b": -3.0},
+        batching=batching,
+    )
+    with _count_compiles() as first:
+        gs.run()
+    assert first["compiles"] == len(gs.devices) == 1
+    with _count_compiles() as rerun:
+        out = gs.run(fixed={"a": 0.5, "b": 4})  # an int casts to the float
+        for _ in gs.batches(fixed={"a": -1.0}):
+            pass
+    assert not rerun, f"a rerun traced or compiled: {dict(rerun)}"
+    assert len(traces) == 1
+    assert out.dtype == np.float64
+    np.testing.assert_array_equal(out, _affine_grid(0.5, 4.0))
+
+
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_rerun_with_a_new_drive_frequency_compiles_nothing(batching):
+    gs = GridSweep(
+        _km_trajectory,
+        KM_SPACE,
+        batch_size=6,
+        progress=False,
+        workers=2,
+        fixed={"freq": 1e6},
+        batching=batching,
+    )
+    at_1MHz = gs.run()
+    with _count_compiles() as counts:
+        at_2MHz = gs.run(fixed={"freq": 2e6})
+    assert not counts, f"a rerun traced or compiled: {dict(counts)}"
+    assert at_1MHz["ok"].all()
+    assert at_2MHz["ok"].all()
+    assert not np.array_equal(at_1MHz["R"], at_2MHz["R"])
+    if batching == "map":
+        np.testing.assert_array_equal(at_2MHz["R"], _km_single_solves(2e6)["R"])
+    else:
+        # The rerun gives the bits of a new sweep at 2 MHz.
+        fresh = GridSweep(
+            _km_trajectory,
+            KM_SPACE,
+            batch_size=6,
+            progress=False,
+            workers=2,
+            fixed={"freq": 2e6},
+            batching="vmap",
+        ).run()
+        np.testing.assert_array_equal(at_2MHz["R"], fresh["R"])
+
+
+def test_fixed_values_can_be_arrays_and_pytrees():
+    def fn(x, w, coeffs):
+        return x * w + coeffs["c0"] + coeffs["c1"][0]
+
+    gs = GridSweep(
+        fn,
+        {"x": jnp.arange(4.0)},
+        progress=False,
+        workers=2,
+        fixed={"w": jnp.arange(3.0), "coeffs": {"c0": 1.0, "c1": (2.0,)}},
+    )
+    x = np.arange(4.0)[:, None]
+    np.testing.assert_array_equal(gs.run(), x * np.arange(3.0) + 3.0)
+    with _count_compiles() as counts:
+        # A list stands for an array when the default is an array.
+        out = gs.run(fixed={"w": [1.0, 1.0, 1.0], "coeffs": {"c0": 0, "c1": (0.5,)}})
+    assert not counts
+    np.testing.assert_array_equal(out, x * np.ones(3) + 0.5)
+
+
+def test_fixed_value_can_be_an_equinox_module():
+    def fn(x, medium):
+        return medium.rho_L * x + medium.c_L
+
+    water = NewtonianMedium(mu=1e-3, rho_L=998.0, c_L=1500.0)
+    gs = GridSweep(fn, {"x": jnp.arange(3.0)}, progress=False, fixed={"medium": water})
+    np.testing.assert_array_equal(gs.run(), 998.0 * np.arange(3.0) + 1500.0)
+    with _count_compiles() as counts:
+        out = gs.run(
+            fixed={"medium": NewtonianMedium(mu=2e-3, rho_L=1000.0, c_L=1480.0)}
+        )
+    assert not counts
+    np.testing.assert_array_equal(out, 1000.0 * np.arange(3.0) + 1480.0)
+
+
+def test_fixed_attribute_holds_read_only_copies_of_the_defaults():
+    w = np.ones(2)
+    gs = GridSweep(
+        lambda x, a, w: a * x + w.sum(),
+        {"x": jnp.arange(3.0)},
+        progress=False,
+        fixed={"a": 2, "w": w},
+    )
+    w[:] = 5.0  # a later change to the caller's array doesn't reach the sweep
+    np.testing.assert_array_equal(gs.fixed["w"], [1.0, 1.0])
+    assert gs.fixed["a"].dtype == np.int64
+    with pytest.raises(ValueError, match="read-only"):
+        gs.fixed["w"][0] = 0.0
+    gs.fixed.pop("a")  # the attribute is a new dict each time
+    assert set(gs.fixed) == {"a", "w"}
+    np.testing.assert_array_equal(gs.run(), 2 * np.arange(3.0) + 2.0)
+
+
+def test_changing_a_nested_container_of_the_fixed_attribute_changes_nothing():
+    gs = GridSweep(
+        lambda x, a, shell: a * x + shell["chi"] + shell["kappa"][0],
+        {"x": jnp.arange(3.0)},
+        progress=False,
+        fixed={"a": 2.0, "shell": {"chi": 0.5, "kappa": [1.0]}},
+    )
+    expected = 2.0 * np.arange(3.0) + 1.5
+    np.testing.assert_array_equal(gs.run(), expected)
+    view = gs.fixed
+    # Each container is a new one, around the same read-only leaves.
+    view["shell"]["chi"] = 0.1
+    view["shell"]["extra"] = 1.0
+    view["shell"]["kappa"].append(2.0)
+    assert sorted(gs.fixed["shell"]) == ["chi", "kappa"]
+    assert gs.fixed["shell"]["chi"] == 0.5
+    assert len(gs.fixed["shell"]["kappa"]) == 1
+    with _count_compiles() as counts:
+        np.testing.assert_array_equal(gs.run(), expected)
+    assert not counts, f"a run traced or compiled: {dict(counts)}"
+
+
+def test_invalid_fixed():
+    ss = {"x": jnp.arange(3.0)}
+    with pytest.raises(TypeError, match="mapping"):
+        GridSweep(_toy_1d, ss, fixed=[("a", 1.0)])
+    with pytest.raises(TypeError, match="strings"):
+        GridSweep(_toy_1d, ss, fixed={1: 1.0})
+    with pytest.raises(ValueError, match="both search_space and fixed"):
+        GridSweep(_toy, SS, fixed={"x": 1.0})
+    with pytest.raises(TypeError, match=r"fixed\['f'\] must be a number"):
+        GridSweep(_toy_1d, ss, fixed={"f": lambda: 0.0})
+    with pytest.raises(TypeError, match=r"fixed\['m'\]\['name'\] must be a number"):
+        GridSweep(_toy_1d, ss, fixed={"m": {"name": "water", "rho": 998.0}})
+
+
+def test_new_fixed_values_that_need_a_recompile_raise():
+    def fn(x, a, n, w, coeffs):
+        return a * x + n + w.sum() + coeffs["c0"]
+
+    gs = GridSweep(
+        fn,
+        {"x": jnp.arange(3.0)},
+        progress=False,
+        fixed={"a": 2.0, "n": 3, "w": np.zeros(2), "coeffs": {"c0": 1.0}},
+    )
+    with pytest.raises(ValueError, match=r"fixed names \['c'\].*fixes only"):
+        gs.run(fixed={"c": 1.0})
+    with pytest.raises(ValueError, match="fixes only"):
+        gs.run(fixed={"x": 1.0})  # a swept axis isn't a fixed parameter
+    with pytest.raises(ValueError, match=r"fixed\['w'\] must keep the shape"):
+        gs.run(fixed={"w": np.zeros(3)})
+    with pytest.raises(ValueError, match=r"fixed\['coeffs'\] must keep the PyTree"):
+        gs.run(fixed={"coeffs": {"c1": 1.0}})
+    with pytest.raises(TypeError, match=r"fixed\['n'\] has dtype float64.*1\.0 inst"):
+        gs.run(fixed={"n": 2.5})
+    with pytest.raises(TypeError, match=r"fixed\['a'\] must be a number"):
+        gs.run(fixed={"a": {"value": 1.0}})
+    with pytest.raises(TypeError, match="mapping"):
+        gs.run(fixed=[("a", 1.0)])
+    # batches checks its argument when you call it, before the first batch.
+    with pytest.raises(ValueError, match="fixes only"):
+        gs.batches(fixed={"c": 1.0})
+    with pytest.raises(ValueError, match="has no fixed parameters"):
+        GridSweep(_toy_1d, {"x": jnp.arange(3.0)}).run(fixed={"a": 1.0})
+    # Casts within a kind, or to a wider kind, are fine.
+    out = gs.run(fixed={"a": 1, "n": True, "w": np.ones(2, np.float32)})
+    np.testing.assert_array_equal(out, np.arange(3.0) + 4.0)
 
 
 # ── threads: streaming, cancellation, errors ────────────────────────────────
@@ -261,9 +655,9 @@ def test_workers_1_runs_on_the_calling_thread():
     threads = []
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         threads.append(threading.current_thread())
-        return run_chunk(c, device)
+        return run_chunk(c, device, fixed)
 
     gs._run_chunk = spy
     _assert_toy_grid(gs.run())
@@ -275,9 +669,9 @@ def test_several_workers_run_on_pool_threads():
     names = set()
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         names.add(threading.current_thread().name)
-        return run_chunk(c, device)
+        return run_chunk(c, device, fixed)
 
     gs._run_chunk = spy
     _assert_toy_grid(gs.run())
@@ -296,12 +690,12 @@ def test_slow_chunk_does_not_block_the_next_batch():
     waited = {}
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         if c == 2:
             later_chunk_started.set()
         if c == 0:
             waited["ok"] = later_chunk_started.wait(timeout=60)
-        return run_chunk(c, device)
+        return run_chunk(c, device, fixed)
 
     gs._run_chunk = spy
     _assert_toy_grid(gs.run())
@@ -333,12 +727,12 @@ def test_closing_batches_early_cancels_queued_chunks(monkeypatch):
     started = set()
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         with lock:
             started.add(c)
         if c >= 2:
             assert release.wait(timeout=60)
-        return run_chunk(c, device)
+        return run_chunk(c, device, fixed)
 
     gs._run_chunk = spy
     it = gs.batches()
@@ -481,10 +875,10 @@ def test_error_in_a_chunk_propagates_and_stops_the_pool():
     )
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         if c == 5:
             raise RuntimeError("chunk 5 failed")
-        return run_chunk(c, device)
+        return run_chunk(c, device, fixed)
 
     gs._run_chunk = spy
     with pytest.raises(RuntimeError, match="chunk 5 failed"):
@@ -501,19 +895,44 @@ def _default_workers() -> int:
 
 @cpu_only
 def test_default_workers_use_process_cpu_count(monkeypatch):
-    monkeypatch.setattr(os, "process_cpu_count", lambda: 3)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 3, raising=False)
     assert _default_workers() == 3
+
+
+# Python 3.12 has no os.process_cpu_count.
+@cpu_only
+def test_default_workers_fall_back_to_cpu_affinity(monkeypatch):
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 5}, raising=False)
+    assert _default_workers() == 2
+
+
+@cpu_only
+def test_default_workers_fall_back_to_cpu_count(monkeypatch):
+    # Without os.sched_getaffinity, as on macOS and Windows, or when it fails.
+    monkeypatch.delattr(os, "process_cpu_count", raising=False)
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 5)
+    assert _default_workers() == 5
+
+    def no_affinity(pid):
+        raise OSError("no affinity mask")
+
+    monkeypatch.setattr(os, "sched_getaffinity", no_affinity, raising=False)
+    assert _default_workers() == 5
 
 
 @cpu_only
 def test_default_workers_fall_back_to_one(monkeypatch):
-    monkeypatch.setattr(os, "process_cpu_count", lambda: None)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: None, raising=False)
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
     assert _default_workers() == 1
 
 
 @cpu_only
 def test_default_device_on_cpu_is_the_first_local_device(monkeypatch):
-    monkeypatch.setattr(os, "process_cpu_count", lambda: 8)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 8, raising=False)
     gs = GridSweep(_toy, SS)
     assert gs.devices == jax.local_devices()[:1]
 
@@ -528,7 +947,7 @@ def test_default_device_on_cpu_is_the_first_local_device(monkeypatch):
 
 @cpu_only
 def test_default_workers_stop_at_31_per_cpu_device(monkeypatch):
-    monkeypatch.setattr(os, "process_cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 64, raising=False)
     ss = {"x": jnp.arange(1000.0), "y": jnp.zeros(1)}
     assert GridSweep(_toy, ss, devices=1).workers == MAX_PER_CPU_DEVICE
     # devices=None uses one CPU device per 31 workers, as far as they go.
@@ -564,7 +983,7 @@ def test_explicit_workers_above_31_per_cpu_device_warn_and_stop_at_31():
 
 @cpu_only
 def test_at_most_31_chunks_run_at_once_on_a_cpu_device(monkeypatch):
-    monkeypatch.setattr(os, "process_cpu_count", lambda: 64)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 64, raising=False)
     gs = GridSweep(
         _toy,
         {"x": jnp.arange(4.0 * MAX_PER_CPU_DEVICE), "y": jnp.arange(2.0)},
@@ -589,7 +1008,7 @@ def _peak_chunks_per_device(gs: GridSweep) -> dict[jax.Device, int]:
     all_busy = threading.Event()
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         with lock:
             running[device] += 1
             peak[device] = max(peak[device], running[device])
@@ -597,7 +1016,7 @@ def _peak_chunks_per_device(gs: GridSweep) -> dict[jax.Device, int]:
                 all_busy.set()
         try:
             all_busy.wait(timeout=30)
-            return run_chunk(c, device)
+            return run_chunk(c, device, fixed)
         finally:
             with lock:
                 running[device] -= 1
@@ -652,6 +1071,13 @@ def test_fn_must_be_callable():
         GridSweep("not a function", SS)
 
 
+def test_invalid_batching():
+    with pytest.raises(ValueError, match="'auto', 'map', or 'vmap', got 'pmap'"):
+        GridSweep(_toy, SS, batching="pmap")
+    with pytest.raises(TypeError):
+        GridSweep(_toy, SS, 512, True, None, None, "map")  # keyword-only
+
+
 def test_parallel_argument_is_gone():
     with pytest.raises(TypeError, match="parallel"):
         GridSweep(_toy, SS, parallel=True)
@@ -670,7 +1096,8 @@ def test_implicit_solver_runs_on_worker_threads():
     np.testing.assert_allclose(out, np.exp(-np.asarray(ks)), rtol=1e-5, atol=1e-9)
 
 
-def test_kellermiksis_kvaerno5_threads_bitwise_equal_serial():
+@pytest.mark.parametrize("batching", ["map", "vmap"])
+def test_kellermiksis_kvaerno5_threads_bitwise_equal_serial(batching):
     cfg = SolverConfig(solver=diffrax.Kvaerno5())
 
     def fn(R0, pressure):
@@ -679,8 +1106,12 @@ def test_kellermiksis_kvaerno5_threads_bitwise_equal_serial():
         return {"R": result.radius, "ok": result.converged}
 
     ss = {"R0": jnp.linspace(2e-6, 4e-6, 3), "pressure": jnp.array([50e3, 150e3])}
-    threads = GridSweep(fn, ss, batch_size=6, progress=False, workers=3)
-    serial = GridSweep(fn, ss, batch_size=2, progress=False, workers=1)
+    threads = GridSweep(
+        fn, ss, batch_size=6, progress=False, workers=3, batching=batching
+    )
+    serial = GridSweep(
+        fn, ss, batch_size=2, progress=False, workers=1, batching=batching
+    )
     # Same chunk shape, so both run the same compiled program.
     assert threads.per_worker == serial.per_worker == 2
     assert threads.workers == 3
@@ -690,6 +1121,13 @@ def test_kellermiksis_kvaerno5_threads_bitwise_equal_serial():
     assert np.isfinite(a["R"]).all()
     for k in a:
         np.testing.assert_array_equal(a[k], b[k])
+    if batching == "map":
+        # Each point gives the bits of a single implicit solve.
+        single = jax.jit(fn)
+        for i, R0 in enumerate(np.asarray(ss["R0"])):
+            for j, p in enumerate(np.asarray(ss["pressure"])):
+                ref = single(R0=R0, pressure=p)
+                np.testing.assert_array_equal(a["R"][i, j], ref["R"])
 
 
 def test_nonconverged_points_are_flagged_not_fatal():
@@ -755,9 +1193,9 @@ def _check_grid_on_several_devices(n_devices: int) -> None:
     used = set()
     run_chunk = gs._run_chunk
 
-    def spy(c, device):
+    def spy(c, device, fixed):
         used.add(device)
-        return run_chunk(c, device)
+        return run_chunk(c, device, fixed)
 
     gs._run_chunk = spy
     np.testing.assert_array_equal(gs.run(), np.arange(64.0) ** 2)
@@ -769,6 +1207,27 @@ def _check_grid_on_several_devices(n_devices: int) -> None:
     # A grid with fewer chunks than devices compiles only for the ones it uses.
     small = GridSweep(fn, {"x": jnp.arange(3.0)}, progress=False, devices=n_devices)
     assert small.devices == local[:3]
+
+    # Fixed values reach every device, and a rerun with new values compiles
+    # nothing on any of them.
+    for batching in ("map", "vmap"):
+        gs = GridSweep(
+            _affine,
+            SS,
+            batch_size=n_devices,
+            progress=False,
+            devices=n_devices,
+            workers=n_devices,
+            fixed={"a": 2.0, "b": -3.0},
+            batching=batching,
+        )
+        with _count_compiles() as first:
+            np.testing.assert_array_equal(gs.run(), _affine_grid(2.0, -3.0))
+        assert first["compiles"] == len(gs.devices) == n_devices
+        with _count_compiles() as rerun:
+            out = gs.run(fixed={"a": -1.0})
+        assert not rerun, dict(rerun)
+        np.testing.assert_array_equal(out, _affine_grid(-1.0, -3.0))
 
     try:
         GridSweep(_toy, SS, devices=n_devices, workers=n_devices - 1)
@@ -800,20 +1259,24 @@ def _check_devices_bitwise_equal_serial(n_devices: int) -> None:
         return {"R": result.radius, "ok": result.converged}
 
     ss = {"R0": jnp.linspace(1e-6, 5e-6, 3), "pressure": jnp.linspace(50e3, 3e5, 3)}
-    many = GridSweep(
-        fn,
-        ss,
-        batch_size=2 * n_devices,
-        progress=False,
-        devices=n_devices,
-        workers=n_devices,
-    )
-    serial = GridSweep(fn, ss, batch_size=2, progress=False, workers=1)
-    assert many.per_worker == serial.per_worker == 2
-    a, b = many.run(), serial.run()
-    assert a["ok"].all()
-    for k in a:
-        np.testing.assert_array_equal(a[k], b[k])
+    for batching in ("map", "vmap"):
+        many = GridSweep(
+            fn,
+            ss,
+            batch_size=2 * n_devices,
+            progress=False,
+            devices=n_devices,
+            workers=n_devices,
+            batching=batching,
+        )
+        serial = GridSweep(
+            fn, ss, batch_size=2, progress=False, workers=1, batching=batching
+        )
+        assert many.per_worker == serial.per_worker == 2
+        a, b = many.run(), serial.run()
+        assert a["ok"].all()
+        for k in a:
+            np.testing.assert_array_equal(a[k], b[k])
 
 
 def _check_host_callback_with_jax_op_finishes(n_devices: int) -> None:

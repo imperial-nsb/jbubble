@@ -129,7 +129,7 @@ recorded = SampledPulse.from_uniform(measured, dt=dt)
 print(f"window: {recorded.t_start * 1e6:.2f} to {recorded.t_stop * 1e6:.2f} µs")
 ```
 
-The default soft envelope halves the first and last samples. If the trace already starts and ends at zero, as here, that changes nothing. Otherwise, pass `envelope=RectangularEnvelope()` to keep them, or `envelope=HannEnvelope()` to taper a trace that's cut off mid-signal.
+The default soft envelope halves the first and last samples. If the trace already starts and ends at zero, as here, that changes nothing. Otherwise, pass `envelope=RectangularEnvelope()` to keep them, or `envelope=HannEnvelope()` to taper a trace that's cut off mid-signal. To avoid derivative jumps at sample boundaries — helpful with `KellerMiksis` and gradient-based fitting — pass `interpolation="cubic"` for a smooth $C^1$ cubic Hermite interpolant.
 
 ## Neural pulses
 

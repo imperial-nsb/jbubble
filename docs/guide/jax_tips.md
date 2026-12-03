@@ -36,6 +36,7 @@ Importing jbubble turns on JAX's 64-bit mode for the whole process, because the 
 | A number in the model or pulse, such as `R0`, `kappa_s`, or `pressure` | No |
 | The class of a part, such as `NoShell` instead of `LipidShell` | Yes |
 | `SaveSpec(num_samples=...)` or `SolverConfig(max_steps=...)` | Yes: these are static |
+| Values in `SaveSpec(ts=...)` of the same length | No |
 | The solver or the step-size controller class | Yes |
 
 Without `jax.jit`, `run_simulation` still compiles the solver, but it treats Python floats in the model as constants, so a new value compiles again. To time a compiled function, call it once to compile, and call `block_until_ready()` on the output, because JAX dispatches work asynchronously.

@@ -12,8 +12,16 @@ This document lists the features and improvements planned for jbubble after 0.2.
 ## Simulation and sweeps
 
 - **`GridSweep` on `jax.shard_map`.** `GridSweep` compiles one executable per device and runs chunks on worker threads. Sharding the grid with `jax.shard_map` compiles once for all devices, but implicit solvers such as `Kvaerno5` fail under sharding until two upstream pull requests are released: [lineax#246](https://github.com/patrick-kidger/lineax/pull/246) and [equinox#1261](https://github.com/patrick-kidger/equinox/pull/1261). The switch is planned after those releases, if it's faster than worker threads on GPUs. The `GridSweep` API stays the same.
-- **Arbitrary sample times in `SaveSpec`.** `SaveSpec` records evenly spaced samples. Planned support for arbitrary sample times lets you compare a simulation with measurements at their own times, such as camera frames at an irregular frame rate.
 - **Saving and loading results.** jbubble 0.1 had HDF5 helpers, `export_hdf5` and `load_hdf5`, which 0.2.0 removes. A designed export for simulations and sweeps, in HDF5 or another format, is planned. A prototype is kept on the `feature/hdf5-io` branch.
+
+## Parameter estimation and identifiability
+
+The current `jbubble.fitting` module is kept as-is while the estimation layer is redesigned around the leaner solver and pulse primitives:
+
+- **Forward-mode sensitivities and Jacobians.** Support forward-mode automatic differentiation alongside reverse-mode gradients for low-dimensional parameter vectors, providing exact residuals and Jacobians for nonlinear least squares and uncertainty quantification.
+- **Differentiable observation operators and time alignment.** Compare simulated radial or acoustic trajectories directly against measurements using masked time-domain and spectral residuals, together with output-side C¹ cubic-Hermite delay shifts (`t_shift`) that avoid re-integrating the ODE when aligning arrival times.
+- **Single-bubble and tied multi-bubble fitting.** Rework `jbubble.fitting` around multi-start nonlinear least squares (including Levenberg–Marquardt polish) over arbitrary parameter subsets, extending cleanly to cohorts of bubbles that share shell parameters while keeping per-bubble radii or arrival times separate.
+- **Local and profile identifiability.** Expose Fisher information, local parameter covariance, and profile-likelihood diagnostics so users can assess which parameters are well-constrained by a measurement and which are practically non-identifiable.
 
 ## Documentation and infrastructure
 
