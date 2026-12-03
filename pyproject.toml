@@ -9,7 +9,7 @@ description = "Differentiable microbubble dynamics in JAX"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 authors = [
     { name = "Callum Rhys Tilbury" },
     { name = "Shima Mohammed" },
@@ -32,6 +32,7 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Physics",
@@ -40,7 +41,11 @@ classifiers = [
 # Lower bounds are the oldest versions CI tests (the `lowest-direct` job).
 # No upper bounds: a weekly CI job tests the newest releases instead.
 dependencies = [
-    "jax>=0.8.1",
+    # jaxlib 0.12.0 is the first release whose CPU backend compiles explicit
+    # solver loops into one kernel by default (~5-6x faster solves, ~12x faster
+    # gradients). jax 0.12.0 still accepts jaxlib 0.11.2, so both floors are needed.
+    "jax>=0.12.0",
+    "jaxlib>=0.12.0",
     # diffrax 0.7.0 and 0.7.1 paired with optimistix 0.1.0 reject every implicit
     # (Kvaerno) step; 0.7.2 is the first release that supports optimistix 0.1.
     "diffrax>=0.7.2",
@@ -54,8 +59,8 @@ dependencies = [
     # already requires optimistix>=0.1.0.
     "optimistix>=0.1.0",
     "optax>=0.2.3",
-    # 2.1.0 is the first release with Python 3.13 wheels.
-    "numpy>=2.1",
+    # jax 0.12.0 requires NumPy 2.2.
+    "numpy>=2.2",
     "tqdm>=4.65",
 ]
 

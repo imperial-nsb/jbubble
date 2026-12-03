@@ -18,7 +18,7 @@ jbubble was first presented at the 2026 IEEE International Ultrasonics Symposium
 
 ## Install
 
-jbubble needs Python 3.13 or later.
+jbubble needs Python 3.12 or later.
 
 ```bash
 pip install jbubble                  # or: uv add jbubble

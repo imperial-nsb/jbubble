@@ -62,7 +62,7 @@ jobs:
           # Oldest supported Python with the declared lower bounds. The Python
           # pin matters: without it, uv picks the newest Python, where the
           # lower bounds have no wheels.
-          - { python: "3.13", deps: lowest-direct }
+          - { python: "3.12", deps: lowest-direct }
           # Newest supported Python, newest releases.
           - { python: "3.14", deps: highest }
     steps:
@@ -97,7 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.13", deps: lowest-direct }
+          - { os: ubuntu-latest, python: "3.12", deps: lowest-direct }
           # The committed lockfile, which is what contributors get from `uv sync`.
           - { os: ubuntu-latest, python: "3.13", deps: locked }
           - { os: ubuntu-latest, python: "3.14", deps: highest }
