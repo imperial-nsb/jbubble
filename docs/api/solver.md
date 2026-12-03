@@ -39,3 +39,7 @@ The Notes of `SolverConfig` explain how to tell whether a problem is stiff.
 To tighten the tolerances, pass them to the constructor you use, for example `SolverConfig.stiff(rtol=1e-8, atol=1e-12)`, or `SolverConfig(stepsize_controller=diffrax.PIDController(rtol=1e-8, atol=1e-12))`. If `result.converged` is `False` because the solve reached `max_steps`, raise `max_steps`, or switch to `SolverConfig.stiff()` if `Dopri5` needs thousands of steps per driving period.
 
 For gradients, keep the default adjoint, `diffrax.RecursiveCheckpointAdjoint()`, which differentiates the discretised solve exactly. Pass `adjoint=diffrax.ForwardMode()` to `run_simulation` or `solve_eom` for forward-mode Jacobians, for example in a Levenberg–Marquardt fit.
+
+## Custom save times
+
+`SaveSpec()` saves 1024 evenly spaced times from `0` to `t_max`. Pass `SaveSpec(ts=...)` to sample the solution at explicit times instead, such as experimental camera frame timestamps. The values in `ts` are promoted to `float64` automatically so `float32` frame times keep the ODE clock in double precision.

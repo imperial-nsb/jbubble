@@ -139,7 +139,8 @@ def run_simulation(
     pulse : Pulse
         Driving pulse.
     save_spec : SaveSpec, optional
-        Output specification (number of samples). `None` uses
+        Output sampling specification (number of evenly spaced samples, or
+        explicit times via `SaveSpec(ts=...)`). `None` uses
         [`SaveSpec()`][jbubble.solver.SaveSpec], 1024 evenly spaced time
         points.
     state0 : BubbleState, optional

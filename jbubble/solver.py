@@ -29,11 +29,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.tree_util as jtu
+import numpy as np
 import optimistix as optx
 from jax.typing import ArrayLike
 
 from .bubble.eom import EquationOfMotion
 from .pulse import Pulse
+from .pulse.base import _concrete
 
 __all__ = ["SaveSpec", "SolverConfig", "solve_eom"]
 
@@ -61,16 +63,72 @@ def _step_to_window_edges(
 class SaveSpec(eqx.Module):
     """Specification for ODE output sampling.
 
+    By default, `solve_eom` saves the solution at `num_samples` evenly spaced
+    times from `0` to `t_max`. Pass `ts` to save at explicit timestamps instead,
+    such as experimental camera frame times.
+
     Parameters
     ----------
     num_samples : int
         Number of evenly spaced time points to record. Default: `1024`.
+        Ignored when `ts` is passed.
+    ts : ArrayLike, shape (N,), optional
+        Explicit times at which to save the solution [s], in non-decreasing
+        order on `[0, t_max]`. Keyword-only. Converted to `float64` so
+        `float32` camera timestamps do not downgrade the solver clock.
+        Default: `None`.
+
+    Raises
+    ------
+    TypeError
+        If `num_samples` is not an integer.
+    ValueError
+        If `num_samples` is less than 1, `ts` is not a non-empty 1D array, or
+        concrete times in `ts` are non-finite or decreasing.
     """
 
     num_samples: int = eqx.field(default=1024, static=True)
+    ts: jax.Array | None = eqx.field(default=None, kw_only=True)
+
+    def __init__(
+        self, num_samples: int = 1024, *, ts: ArrayLike | None = None
+    ) -> None:
+        if isinstance(num_samples, bool) or not isinstance(
+            num_samples, (int, np.integer)
+        ):
+            if isinstance(num_samples, (jax.Array, np.ndarray, list, tuple)):
+                raise TypeError(
+                    "num_samples must be an integer; to pass explicit save times, "
+                    "use SaveSpec(ts=...)."
+                )
+            raise TypeError(
+                f"num_samples must be an integer, got {type(num_samples).__name__}."
+            )
+        n = int(num_samples)
+        if n < 1:
+            raise ValueError(f"num_samples must be at least 1, got {n}.")
+        self.num_samples = n
+
+        if ts is None:
+            self.ts = None
+            return
+
+        ts_arr = jnp.asarray(ts, dtype=jnp.float64)
+        if ts_arr.ndim != 1 or ts_arr.shape[0] < 1:
+            raise ValueError(
+                "SaveSpec ts must be a non-empty 1D array of times [s], "
+                f"got shape {ts_arr.shape}."
+            )
+        concrete_ts = _concrete(ts_arr)
+        if concrete_ts is not None:
+            if not np.all(np.isfinite(concrete_ts)):
+                raise ValueError("SaveSpec ts must contain finite values.")
+            if np.any(np.diff(concrete_ts) < 0):
+                raise ValueError("SaveSpec ts must be in non-decreasing order.")
+        self.ts = ts_arr
 
     def build(self, t0: jax.Array, t1: jax.Array) -> diffrax.SaveAt:
-        """Return a `diffrax.SaveAt` with `num_samples` times from `t0` to `t1`.
+        """Return a `diffrax.SaveAt` for `ts` (if set) or `num_samples` points.
 
         Parameters
         ----------
@@ -84,6 +142,8 @@ class SaveSpec(eqx.Module):
         diffrax.SaveAt
             Save specification for `diffrax.diffeqsolve`.
         """
+        if self.ts is not None:
+            return diffrax.SaveAt(ts=self.ts)
         ts = jnp.linspace(t0, t1, self.num_samples)
         return diffrax.SaveAt(ts=ts)
 
@@ -441,18 +501,41 @@ def solve_eom(
     """
     if save_spec is None:
         save_spec = SaveSpec()
-    assert isinstance(save_spec, SaveSpec)
+    if not isinstance(save_spec, SaveSpec):
+        raise TypeError(
+            f"save_spec must be a SaveSpec, got {type(save_spec).__name__}."
+        )
 
     if config is None:
         config = SolverConfig()
-    assert isinstance(config, SolverConfig)
+    if not isinstance(config, SolverConfig):
+        raise TypeError(f"config must be a SolverConfig, got {type(config).__name__}.")
 
     y0 = eom.initial_state() if y0 is None else _with_equilibrium(eom, y0)
     scale = jax.lax.stop_gradient(eom.state_scale(y0))
     z0 = jtu.tree_map(jnp.divide, y0, scale)
 
-    t0 = jnp.asarray(0.0)
-    t1 = jnp.asarray(pulse.t_end if t_max is None else t_max)
+    t0 = jnp.asarray(0.0, dtype=jnp.float64)
+    end = pulse.t_end if t_max is None else t_max
+    t1 = jnp.asarray(end, dtype=jnp.float64)
+    concrete_t1 = _concrete(t1)
+    if concrete_t1 is not None:
+        if not np.isfinite(concrete_t1) or float(concrete_t1) < 0.0:
+            raise ValueError(
+                f"t_max must be finite and non-negative, got {float(concrete_t1)!r} s."
+            )
+    if save_spec.ts is not None:
+        concrete_ts = _concrete(save_spec.ts)
+        if concrete_ts is not None and concrete_t1 is not None:
+            if (
+                float(concrete_ts[0]) < 0.0
+                or float(concrete_ts[-1]) > float(concrete_t1)
+            ):
+                raise ValueError(
+                    "SaveSpec ts must lie within [0, t_max]: got "
+                    f"[{float(concrete_ts[0])!r}, {float(concrete_ts[-1])!r}] s "
+                    f"for t_max={float(concrete_t1)!r} s."
+                )
     saveat = save_spec.build(t0, t1)
 
     progress_meter = (
