@@ -181,6 +181,87 @@ class TestSampledPulse:
         dp_dt = jax.grad(pulse)(t)
         assert jnp.isfinite(dp_dt)
 
+    def test_linear_default_matches_jnp_interp(self):
+        ts = jnp.array([0.0, 1e-6, 2.5e-6, 5e-6])
+        ps = jnp.array([0.0, 80e3, -60e3, 10e3])
+        pulse = SampledPulse(ts=ts, pressures=ps, envelope=NoEnvelope())
+        tq = jnp.linspace(-0.5e-6, 5.5e-6, 50)
+        np.testing.assert_array_equal(jax.vmap(pulse)(tq), jnp.interp(tq, ts, ps))
+
+    @pytest.mark.parametrize(
+        "ts",
+        [
+            jnp.linspace(0.0, 4e-6, 9),
+            jnp.array([0.0, 0.3e-6, 0.9e-6, 1.8e-6, 2.4e-6, 4.0e-6]),
+        ],
+        ids=["uniform", "nonuniform"],
+    )
+    def test_cubic_reproduces_quadratic_and_samples(self, ts):
+        # Exact for quadratic p(t) = a*t^2 + b*t + c on uniform and non-uniform grids
+        a, b, c = 1e16, -2e10, 5e3
+        ps = a * ts**2 + b * ts + c
+        pulse = SampledPulse(
+            ts=ts, pressures=ps, envelope=NoEnvelope(), interpolation="cubic"
+        )
+        # Reproduces every sample cleanly
+        np.testing.assert_allclose(jax.vmap(pulse)(ts), ps, rtol=1e-14, atol=1e-10)
+        tq = jnp.linspace(float(ts[0]), float(ts[-1]), 120)
+        np.testing.assert_allclose(
+            jax.vmap(pulse)(tq), a * tq**2 + b * tq + c, rtol=1e-12, atol=1e-9
+        )
+        # Holds endpoints outside [ts[0], ts[-1]]
+        assert float(pulse(jnp.asarray(-1e-6))) == pytest.approx(float(ps[0]))
+        assert float(pulse(jnp.asarray(6e-6))) == pytest.approx(float(ps[-1]))
+
+    def test_cubic_derivative_continuous_across_samples(self):
+        ts = jnp.linspace(0.0, 4e-6, 17)
+        ps = 100e3 * jnp.sin(2 * jnp.pi * 0.7e6 * ts)
+        p_lin = SampledPulse(ts=ts, pressures=ps, envelope=NoEnvelope())
+        p_cub = SampledPulse(
+            ts=ts, pressures=ps, envelope=NoEnvelope(), interpolation="cubic"
+        )
+        dp_lin = jax.grad(p_lin)
+        dp_cub = jax.grad(p_cub)
+        eps = 1e-14
+        slope_scale = 2 * jnp.pi * 0.7e6 * 100e3
+        max_lin_jump = max(
+            abs(float(dp_lin(jnp.asarray(t - eps))) - float(dp_lin(jnp.asarray(t + eps))))
+            for t in ts[1:-1]
+        )
+        max_cub_jump = max(
+            abs(float(dp_cub(jnp.asarray(t - eps))) - float(dp_cub(jnp.asarray(t + eps))))
+            for t in ts[1:-1]
+        )
+        assert max_lin_jump > 0.1 * slope_scale
+        assert max_cub_jump < 1e-6 * slope_scale
+
+    def test_cubic_from_uniform_jit_vmap_and_simulate(self):
+        dt = 100e-9
+        ts = jnp.arange(51) * dt
+        ps = 100e3 * jnp.sin(2 * jnp.pi * 1e6 * ts)
+
+        def loss(pressures):
+            pulse = SampledPulse.from_uniform(
+                pressures, dt=dt, interpolation="cubic"
+            )
+            eom, _ = free_bubble()
+            res = run_simulation(
+                eom, pulse, save_spec=SaveSpec(num_samples=64), t_max=5e-6
+            )
+            return jnp.mean((res.radius / eom.R0 - 1.0) ** 2), res.converged
+
+        (val, converged), grad = jax.jit(jax.value_and_grad(loss, has_aux=True))(ps)
+        assert bool(converged)
+        assert jnp.isfinite(val) and bool(jnp.all(jnp.isfinite(grad)))
+
+    def test_cubic_validation(self):
+        ts = jnp.linspace(0.0, 2e-6, 2)
+        ps = jnp.zeros(2)
+        with pytest.raises(ValueError, match="interpolation"):
+            SampledPulse(ts=ts, pressures=ps, interpolation="spline")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="at least 3"):
+            SampledPulse(ts=ts, pressures=ps, interpolation="cubic")
+
 
 class TestNeuralPulse:
     def test_creates_and_evaluates(self):
