@@ -12,7 +12,7 @@ jbubble simulates the radial oscillations of acoustically driven gas bubbles, su
 - **Drive** them with tone bursts, chirps, measured waveforms, or learned pulses, and combine pulses with `+` and `*`.
 - **Sweep** thousands of bubbles at once with `jax.vmap` or with [`GridSweep`][jbubble.utils.gridsweep.GridSweep], which uses every CPU core by default.
 - **Differentiate** any output with respect to any input, including shell parameters, the pulse, and the weights of a neural network.
-- **Fit** model parameters to measured radius curves or hydrophone signals with [`fit_parameters`][jbubble.fitting.fit_parameters], or learn a constitutive law, such as the surface tension $\sigma(R)$, with a neural network.
+- **Optimise and learn** constitutive laws with `jax.grad` and standard JAX tools, as in [Learn a shell law](examples/10_learn_shell_law.md), or use the companion `bubfit` library for full parameter estimation and identifiability.
 
 jbubble was first presented at the 2026 IEEE International Ultrasonics Symposium (IUS). Version 0.2 is beta software: the API can still change between minor versions, and the [changelog](changelog.md) lists every change.
 
@@ -53,11 +53,11 @@ print(f"peak R/R0 = {result.radius.max() / eom.R0:.2f}")
 
 - **[Guide](guide/bubble_models.md)**
 
-    How the physics fits together: [bubble models](guide/bubble_models.md), [pulses](guide/pulse_shapes.md), [solvers](guide/solvers.md), [sweeps](guide/sweeps.md), [fitting](guide/fitting.md), and [JAX tips](guide/jax_tips.md).
+    How the physics fits together: [bubble models](guide/bubble_models.md), [pulses](guide/pulse_shapes.md), [solvers](guide/solvers.md), [sweeps](guide/sweeps.md), and [JAX tips](guide/jax_tips.md).
 
 - **[Examples](examples/index.md)**
 
-    Eleven runnable examples, from a first simulation to learning a shell law with a neural network. Each one opens in Google Colab.
+    Ten runnable examples, from a first simulation to learning a shell law with a neural network. Each one opens in Google Colab.
 
 - **[API reference](api/index.md)**
 

@@ -127,5 +127,5 @@ Before you compute a spectrum or resolve an inertial collapse, read the sampling
 
 - [Bubble models](bubble_models.md): every equation of motion, gas, shell, and medium, and how to add your own.
 - [Pulse shapes](pulse_shapes.md): tone bursts, chirps, measured waveforms, and pulse algebra.
-- [Parameter sweeps](sweeps.md) and [Fit model parameters to data](fitting.md): batches, gradients, and optimisation.
+- [Parameter sweeps](sweeps.md): batches and grids with `jax.vmap` and [`GridSweep`][jbubble.utils.gridsweep.GridSweep].
 - [Examples](../examples/index.md): runnable scripts with figures, starting with [Your first simulation](../examples/01_first_simulation.md).

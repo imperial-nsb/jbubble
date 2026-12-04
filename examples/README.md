@@ -1,6 +1,6 @@
 # Examples
 
-These 11 scripts take you from a first simulation to learning a shell law from data. Each one is self-contained, prints a short summary of its key numbers, and draws its figures with jbubble's Matplotlib style.
+These 10 scripts take you from a first simulation to learning a shell law from data. Each one is self-contained, prints a short summary of its key numbers, and draws its figures with jbubble's Matplotlib style.
 
 The scripts use the [Jupytext](https://jupytext.readthedocs.io/) percent format: a `# %%` line starts a code cell, and a `# %% [markdown]` line starts a cell of narrative text. You can run a script with `python`, step through its cells in an editor that supports them, such as VS Code or PyCharm, or open it as a notebook in Google Colab. The [example gallery](https://imperial-nsb.github.io/jbubble/examples/) shows every example with its output.
 
@@ -29,7 +29,7 @@ Each figure opens in a window, and the script continues when you close it. To ru
 The heavier examples read the environment variable `JBUBBLE_QUICK`. To shrink their sweeps and training loops so that they finish sooner, set it to `1`:
 
 ```bash
-JBUBBLE_QUICK=1 MPLBACKEND=Agg python examples/11_learn_shell_law.py
+JBUBBLE_QUICK=1 MPLBACKEND=Agg python examples/10_learn_shell_law.py
 ```
 
 The quick results are coarser, so use the default settings to reproduce the figures in the gallery.
@@ -49,5 +49,4 @@ Runtimes are approximate, measured on a laptop CPU with the default settings, an
 | 07 | [Solvers and stiffness](07_solvers_and_stiffness.py) | Measure when small or viscous bubbles make the problem stiff, check `converged`, and switch to `SolverConfig.stiff()` | 40 s | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imperial-nsb/jbubble/blob/gh-pages/examples/notebooks/07_solvers_and_stiffness.ipynb) |
 | 08 | [Custom physics](08_custom_physics.py) | Write your own `Property` and `MediumModel`, and add a neural network with `NeuralProperty` | 5 s | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imperial-nsb/jbubble/blob/gh-pages/examples/notebooks/08_custom_physics.ipynb) |
 | 09 | [Gradients and optimisation](09_gradients_and_optimisation.py) | Differentiate a simulation with `jax.grad`, check it against finite differences, and climb to a resonance peak with Optax | 20 s | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imperial-nsb/jbubble/blob/gh-pages/examples/notebooks/09_gradients_and_optimisation.ipynb) |
-| 10 | [Fit shell parameters](10_fit_shell_parameters.py) | Recover a lipid shell's elasticity and viscosity from noisy radius curves with `fit_parameters` | 60 s | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imperial-nsb/jbubble/blob/gh-pages/examples/notebooks/10_fit_shell_parameters.ipynb) |
-| 11 | [Learn a shell law](11_learn_shell_law.py) | Train a neural network to learn a shell's surface tension law from radius curves at several pressures | 90 s | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imperial-nsb/jbubble/blob/gh-pages/examples/notebooks/11_learn_shell_law.ipynb) |
+| 10 | [Learn a shell law](10_learn_shell_law.py) | Train a neural network to learn a shell's surface tension law from radius curves at several pressures | 90 s | [![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/imperial-nsb/jbubble/blob/gh-pages/examples/notebooks/10_learn_shell_law.ipynb) |

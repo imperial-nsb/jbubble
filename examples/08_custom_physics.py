@@ -313,7 +313,7 @@ ax.legend(loc="upper left", bbox_to_anchor=(0.0, 0.9))
 plt.show()
 
 # %% [markdown]
-# Example 11 trains a network like this one with `fit_parameters` to recover the Marmottant law from radius curves alone.
+# Example 10 trains a network like this one with Equinox and Optax to recover the Marmottant law from radius curves alone.
 #
 # ## References
 #

@@ -255,7 +255,7 @@ net = eqx.nn.MLP(
 learned_shell = LipidShell(sigma=NeuralProperty(net=net), kappa_s=7.5e-9)
 ```
 
-To fit such a network to data, see [Learn a constitutive law with a neural network](fitting.md#learn-a-constitutive-law-with-a-neural-network). To write a new medium or shell model rather than a coefficient, subclass [`MediumModel`][jbubble.bubble.medium.MediumModel] or [`ShellModel`][jbubble.bubble.shell.ShellModel]; the example [Custom physics](../examples/08_custom_physics.md) shows how.
+To train such a network from data, see [Learn a shell law](../examples/10_learn_shell_law.md). To write a new medium or shell model rather than a coefficient, subclass [`MediumModel`][jbubble.bubble.medium.MediumModel] or [`ShellModel`][jbubble.bubble.shell.ShellModel]; the example [Custom physics](../examples/08_custom_physics.md) shows how.
 
 ## Set the initial state
 

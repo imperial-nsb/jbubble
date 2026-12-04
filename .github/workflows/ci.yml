@@ -83,7 +83,7 @@ jobs:
             highest)       uv sync --upgrade ;;
           esac
       - name: Show resolved versions
-        run: uv pip list | grep -iE '^(jax|jaxlib|diffrax|equinox|lineax|optimistix|optax|numpy|scipy) '
+        run: uv pip list | grep -iE '^(jax|jaxlib|diffrax|equinox|lineax|optimistix|numpy|scipy) '
       - name: Test
         run: uv run --no-sync pytest -n auto -m "not slow"
 
@@ -120,7 +120,7 @@ jobs:
             highest)       uv sync --upgrade ;;
           esac
       - name: Show resolved versions
-        run: uv pip list | grep -iE '^(jax|jaxlib|diffrax|equinox|lineax|optimistix|optax|numpy|scipy) '
+        run: uv pip list | grep -iE '^(jax|jaxlib|diffrax|equinox|lineax|optimistix|numpy|scipy) '
       - name: Test
         run: uv run --no-sync pytest -n auto
 

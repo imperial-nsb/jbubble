@@ -6,11 +6,9 @@ All public APIs are documented here with full signatures, parameters, and govern
 
 ```
 jbubble/
-├── __init__.py           # run_simulation, fit_parameters, SaveSpec, SolverConfig, solve_eom, FitResult
-├── simulation.py         # SimulationResult
+├── __init__.py           # run_simulation, SaveSpec, SolverConfig, solve_eom
+├── simulation.py         # SimulationResult (including sample_radius)
 ├── solver.py             # SaveSpec, SolverConfig, solve_eom
-├── metrics.py            # mse_radius, mse_emission, …
-├── fitting.py            # fit_parameters, FitResult, Parameter, unwrap
 ├── bubble/
 │   ├── state.py          # BubbleState
 │   ├── property.py       # Property, ConstantProperty, NeuralProperty, as_property
@@ -37,11 +35,9 @@ Only top-level orchestration functions are re-exported from the package root:
 # Top-level imports
 from jbubble import (
     run_simulation,
-    fit_parameters,
     SaveSpec,
     SolverConfig,
     solve_eom,
-    FitResult,
 )
 
 # Subpackage imports (required for all model classes)
@@ -67,7 +63,6 @@ from jbubble.pulse import SoftRectangularEnvelope, HannEnvelope, TukeyEnvelope
 from jbubble.pulse.shapes import Sine, Square, Sawtooth
 from jbubble.utils.presets import free_bubble, lipid_bubble, thick_shell_bubble
 from jbubble.utils.gridsweep import GridSweep
-from jbubble.fitting import Parameter, unwrap
 ```
 
 ## Pages
@@ -80,6 +75,4 @@ from jbubble.fitting import Parameter, unwrap
 | [acoustics](acoustics.md) | EmissionModel, IncompressibleMonopole, QuasiAcoustic |
 | [solver](solver.md) | SaveSpec, SolverConfig, solve_eom |
 | [simulation](simulation.md) | SimulationResult, run_simulation |
-| [metrics](metrics.md) | Differentiable loss functions |
-| [fitting](fitting.md) | fit_parameters, FitResult, Parameter, unwrap |
 | [utils](utils.md) | Presets, GridSweep, figure styles |

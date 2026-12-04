@@ -143,9 +143,7 @@ class SimulationResult(eqx.Module):
             t_shift, dtype=self.ts.dtype
         )
         s = jnp.clip(t_query - t0, 0.0, span) / h
-        i = jnp.clip(
-            jnp.floor(jax.lax.stop_gradient(s)).astype(jnp.int32), 0, m - 2
-        )
+        i = jnp.clip(jnp.floor(jax.lax.stop_gradient(s)).astype(jnp.int32), 0, m - 2)
         u = s - i
         u2 = u * u
         u3 = u2 * u
@@ -153,12 +151,7 @@ class SimulationResult(eqx.Module):
         h10 = u3 - 2.0 * u2 + u
         h01 = -2.0 * u3 + 3.0 * u2
         h11 = u3 - u2
-        r = (
-            h00 * R[i]
-            + h10 * h * R_dot[i]
-            + h01 * R[i + 1]
-            + h11 * h * R_dot[i + 1]
-        )
+        r = h00 * R[i] + h10 * h * R_dot[i] + h01 * R[i + 1] + h11 * h * R_dot[i + 1]
         before = (
             self.state.R0[0]
             if fill_before is None

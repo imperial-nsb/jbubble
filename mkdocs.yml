@@ -80,7 +80,6 @@ plugins:
             - https://docs.jax.dev/en/latest/objects.inv
             - https://docs.kidger.site/equinox/objects.inv
             - https://docs.kidger.site/diffrax/objects.inv
-            - https://optax.readthedocs.io/en/latest/objects.inv
           options:
             extensions:
               - scripts/griffe_extensions.py:DropValueTypeDocstrings
@@ -148,7 +147,6 @@ nav:
     - Pulse shapes: guide/pulse_shapes.md
     - Solvers and stiffness: guide/solvers.md
     - Parameter sweeps: guide/sweeps.md
-    - Fitting: guide/fitting.md
     - JAX tips: guide/jax_tips.md
   - Examples: examples/index.md
   - API reference:
@@ -159,8 +157,6 @@ nav:
     - acoustics: api/acoustics.md
     - solver: api/solver.md
     - simulation: api/simulation.md
-    - metrics: api/metrics.md
-    - fitting: api/fitting.md
     - utils: api/utils.md
   - Citing: citing.md
   - Changelog: changelog.md

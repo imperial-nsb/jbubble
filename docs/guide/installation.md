@@ -18,7 +18,7 @@ uv add jbubble
 
 ## Install the optional extra
 
-The `examples` extra installs `matplotlib`, which the [example scripts](../examples/index.md) and the `jbubble.style` figure styles need. To install jbubble with it, run one of the following commands:
+The `examples` extra installs `matplotlib` and `optax`, which the [example scripts](../examples/index.md) and the `jbubble.style` figure styles need. To install jbubble with it, run one of the following commands:
 
 ```bash
 pip install "jbubble[examples]"
@@ -72,10 +72,9 @@ It prints `converged: True` and `peak R/R0: 1.59`. The first run takes a few sec
 | `diffrax` | Adaptive ODE solvers (`Dopri5` by default) |
 | `optimistix` | Root finding inside the implicit solver of [`SolverConfig.stiff`][jbubble.solver.SolverConfig.stiff] |
 | `lineax` | Linear solves inside diffrax's implicit solvers |
-| `optax` | Optimisers for [`fit_parameters`][jbubble.fitting.fit_parameters] |
 | `numpy` | Host-side arrays for sweeps |
 | `tqdm` | Progress bars for [`GridSweep`][jbubble.utils.gridsweep.GridSweep] |
-| `matplotlib` | Plotting in the examples (optional, `examples` extra) |
+| `matplotlib`, `optax` | Plotting and gradient optimisation in the examples (optional, `examples` extra) |
 
 !!! note "64-bit floats"
     Importing jbubble turns on JAX's 64-bit mode (`jax.config.update("jax_enable_x64", True)`) for the whole process, because bubble dynamics need double precision. Arrays that you create with `jax.numpy` after the import are 64-bit by default.

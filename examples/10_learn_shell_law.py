@@ -1,7 +1,7 @@
 # %% [markdown]
 # # Learn a shell law with a neural network
 #
-# When you don't know the form of a constitutive law, you can learn it from data. In this example, a small neural network takes the place of the surface tension $\sigma(R)$ of a lipid shell, and `fit_parameters` trains its weights on radius curves recorded at six driving pressures. The network recovers the buckling, elastic, and ruptured regimes of the Marmottant law without being told that they exist.
+# When you don't know the form of a constitutive law, you can learn it from data. In this example, a small neural network takes the place of the surface tension $\sigma(R)$ of a lipid shell, and an Equinox + Optax training loop fits its weights to radius curves recorded at six driving pressures. The network recovers the buckling, elastic, and ruptured regimes of the Marmottant law without being told that they exist.
 
 # %%
 import os
@@ -14,14 +14,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import optax
 
-from jbubble import SaveSpec, fit_parameters, run_simulation
+from jbubble import SaveSpec, run_simulation
 from jbubble.bubble.eom import KellerMiksis
 from jbubble.bubble.gas import PolytropicGas
 from jbubble.bubble.medium import NewtonianMedium
 from jbubble.bubble.property import NeuralProperty
 from jbubble.bubble.shell import LipidShell, MarmottantSurfaceTension
 from jbubble.bubble.state import BubbleState
-from jbubble.metrics import normalised_mse_radius
 from jbubble.pulse import HannEnvelope, ToneBurst
 from jbubble.pulse.shapes import Sine
 
@@ -125,45 +124,73 @@ n_weights = sum(w.size for w in jax.tree.leaves(eqx.filter(sigma0, eqx.is_array)
 print(f"The network has {n_weights} weights")
 
 # %% [markdown]
-# ## Train it with `fit_parameters`
+# ## Train it with Equinox and Optax
 #
-# `params0` can be any Equinox module: `fit_parameters` fits every floating-point array inside it, here the network's weights, and passes the module to `make_model`. Each recording is one entry of `conditions`, and the six recordings run in parallel with `jax.vmap`. A cosine-decay learning rate lets the fit settle at the end of training.
+# [`NeuralProperty`](https://imperial-nsb.github.io/jbubble/api/bubble/#jbubble.bubble.property.NeuralProperty) is an Equinox module, so `eqx.partition` separates the trainable neural-network arrays from static structure and `eqx.filter_value_and_grad` differentiates the mean normalised radius MSE across all six `jax.vmap`ped pressures at once. A cosine-decay learning rate lets the fit settle at the end of training.
 #
-# `step_callback` keeps a few snapshots of the network, so that you can watch the law take shape.
+# The loop records the loss trajectory and keeps a few snapshots of `sigma` so you can watch the law take shape.
 
 
 # %%
-def make_model(sigma, condition):
-    return make_eom(sigma), make_pulse(condition["pressure"])
+pressures_arr = jnp.asarray(PRESSURES)
+targets_arr = jnp.stack([c["radius"] for c in conditions])
 
 
-def loss_fn(result, condition):
-    return normalised_mse_radius(result.radius, condition["radius"], R0)
+def batch_loss(trainable, static):
+    sigma = eqx.combine(trainable, static)
+
+    def one(pressure, target_radius):
+        result = run_simulation(
+            make_eom(sigma),
+            make_pulse(pressure),
+            save_spec=SAVE_SPEC,
+            t_max=T_MAX,
+            warn=False,
+        )
+        return jnp.mean(((result.radius - target_radius) / R0) ** 2)
+
+    return jnp.mean(jax.vmap(one)(pressures_arr, targets_arr))
+
+
+optimizer = optax.adam(optax.cosine_decay_schedule(1e-2, N_STEPS, alpha=0.05))
+trainable, static = eqx.partition(sigma0, eqx.is_inexact_array)
+opt_state = optimizer.init(trainable)
+
+
+@eqx.filter_jit
+def train_step(trainable, static, opt_state):
+    loss, grads = eqx.filter_value_and_grad(batch_loss)(trainable, static)
+    updates, opt_state = optimizer.update(grads, opt_state, trainable)
+    return eqx.apply_updates(trainable, updates), opt_state, loss
 
 
 snapshot_steps = (0, N_STEPS // 5, N_STEPS)
-snapshots = {}
-
-
-def keep_snapshots(step, sigma, loss):
-    if step in snapshot_steps:
-        snapshots[step] = sigma
-
+snapshots = {0: sigma0}
+loss_history = [float(eqx.filter_jit(batch_loss)(trainable, static))]
+log_every = max(N_STEPS // 10, 1)
 
 start = time.perf_counter()
-fit = fit_parameters(
-    make_model,
-    sigma0,
-    conditions=conditions,
-    loss_fn=loss_fn,
-    optimizer=optax.adam(optax.cosine_decay_schedule(1e-2, N_STEPS, alpha=0.05)),
-    n_steps=N_STEPS,
-    save_spec=SAVE_SPEC,
-    t_max=T_MAX,
-    step_callback=keep_snapshots,
-    log_every=N_STEPS // 10,
-)
-print(f"Training took {time.perf_counter() - start:.0f} s: {fit.message}")
+for step_i in range(1, N_STEPS + 1):
+    trainable, opt_state, _ = train_step(trainable, static, opt_state)
+    loss_val = float(eqx.filter_jit(batch_loss)(trainable, static))
+    loss_history.append(loss_val)
+    cur_sigma = eqx.combine(trainable, static)
+    if step_i in snapshot_steps:
+        snapshots[step_i] = cur_sigma
+    if step_i % log_every == 0 or step_i == N_STEPS:
+        print(f"  step {step_i:>4} / {N_STEPS}  loss = {loss_val:.4e}")
+
+learned_sigma = eqx.combine(trainable, static)
+learned_results = [
+    run_simulation(
+        make_eom(learned_sigma),
+        make_pulse(p),
+        save_spec=SAVE_SPEC,
+        t_max=T_MAX,
+    )
+    for p in PRESSURES
+]
+print(f"Training took {time.perf_counter() - start:.0f} s")
 
 # %% [markdown]
 # ## Compare the learned law with the truth
@@ -181,12 +208,12 @@ def evaluate(sigma):
 
 
 sigma_true = evaluate(true_sigma)
-sigma_learned = evaluate(fit.params)
+sigma_learned = evaluate(learned_sigma)
 inside = (np.asarray(x) >= x_lo) & (np.asarray(x) <= x_hi)
 rmse = np.sqrt(np.mean((sigma_learned - sigma_true)[inside] ** 2))
-print(f"Loss {float(fit.loss_history[0]):.2e} -> {float(fit.loss_history[-1]):.2e}")
+print(f"Loss {loss_history[0]:.2e} -> {loss_history[-1]:.2e}")
 print(f"RMS error in sigma(R) over the recorded range: {rmse:.1f} mN/m")
-learned_r0 = float(fit.params(BubbleState(R=jnp.array(R0), R0=jnp.array(R0)))) * 1e3
+learned_r0 = float(learned_sigma(BubbleState(R=jnp.array(R0), R0=jnp.array(R0)))) * 1e3
 true_r0 = float(true_sigma(BubbleState(R=jnp.array(R0), R0=jnp.array(R0)))) * 1e3
 print(f"sigma(R0): learned {learned_r0:.1f} mN/m, true {true_r0:.1f} mN/m")
 
@@ -198,7 +225,7 @@ ax_sigma = fig.add_subplot(grid[:, 1])
 ax_low = fig.add_subplot(grid[0, 2])
 ax_high = fig.add_subplot(grid[1, 2], sharex=ax_low)
 
-ax_loss.semilogy(fit.loss_history, color="C0")
+ax_loss.semilogy(loss_history, color="C0")
 ax_loss.set_xlabel("step")
 ax_loss.set_ylabel("loss (normalised MSE)")
 ax_loss.set_title("Training loss")
@@ -234,7 +261,7 @@ ax_sigma.set_title("Learned surface tension")
 ax_sigma.legend(loc="lower right")
 
 for ax, index in ((ax_low, 0), (ax_high, len(PRESSURES) - 1)):
-    condition, result = conditions[index], fit.result[index]
+    condition, result = conditions[index], learned_results[index]
     ax.plot(ts_us, condition["radius"] / R0, ".", ms=3, color="0.55", label="data")
     ax.plot(ts_us, result.radius / R0, color="C0", lw=1.4, label="learned model")
     ax.set_ylabel(r"$R/R_0$")
@@ -261,4 +288,4 @@ plt.show()
 #
 # Outside the recorded range, the data say nothing, so the network's values there are a guess. Here, the saturated sigmoid happens to continue the right trend, but nothing guarantees it. Record at the amplitudes where you want to know the law.
 #
-# To turn the learned curve into numbers, such as the buckling radius or the elasticity, fit a parametric law to it, or fit that law to the data directly, as in example 10. For more on neural laws, failed trial steps, and solver settings for training, see the [fitting guide](https://imperial-nsb.github.io/jbubble/guide/fitting/).
+# To turn the learned curve into numbers, such as the buckling radius or the elasticity, fit a parametric law to it, or use the companion `bubfit` library to fit parametric shell laws directly to data.

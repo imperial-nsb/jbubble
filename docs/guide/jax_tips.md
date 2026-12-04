@@ -98,4 +98,4 @@ For grids of parameters, use [`GridSweep`][jbubble.utils.gridsweep.GridSweep], w
 
 ## Fit parameters to data
 
-[`fit_parameters`][jbubble.fitting.fit_parameters] combines these pieces: it compiles the simulation, differentiates a loss through it, and steps an [optax](https://optax.readthedocs.io) optimiser, with bounds, several recordings at once, and retries for failed solves. See [Fit model parameters to data](fitting.md).
+For bounded parameter transforms, masked time-domain and spectral objectives, batched cohort fits, and Fisher/profile identifiability analysis built on `jbubble`, use the companion `bubfit` library.

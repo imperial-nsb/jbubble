@@ -53,14 +53,13 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import optax
-from jbubble import SaveSpec, fit_parameters, run_simulation
+from jbubble import SaveSpec, run_simulation
 from jbubble.bubble.eom import KellerMiksis, RayleighPlesset
 from jbubble.bubble.gas import PolytropicGas, VanDerWaalsGas
 from jbubble.bubble.medium import NewtonianMedium
 from jbubble.bubble.property import NeuralProperty
 from jbubble.bubble.shell import LipidShell, MarmottantSurfaceTension, NoShell
 from jbubble.bubble.state import BubbleState
-from jbubble.metrics import normalised_mse_radius
 from jbubble.pulse import HannEnvelope, ToneBurst
 from jbubble.pulse.shapes import Sine
 from jbubble.utils import GridSweep
@@ -585,30 +584,61 @@ def neural_sigma(out: pathlib.Path, quick: bool) -> list[pathlib.Path]:
         np.unique(np.geomspace(1, n_steps, n_snapshots).round().astype(int))
     )
     snap_steps |= {0, n_steps}
-    snapshots: dict[int, NeuralProperty] = {}
-    losses: list[float] = []
+    pressures = jnp.asarray([c["pressure"] for c in conditions])
+    targets = jnp.stack([c["radius"] for c in conditions])
+    params = NeuralProperty(net=net)
+    opt = optax.adam(0.01)
+    opt_state = opt.init(eqx.filter(params, eqx.is_inexact_array))
 
-    def record(step: int, params: NeuralProperty, loss: float) -> None:
-        losses.append(loss)
-        if step in snap_steps:
-            snapshots[step] = params
+    def _one_loss(p: NeuralProperty, pressure, target_radius):
+        res = run_simulation(
+            *_shell_model(p, pressure),
+            save_spec=SIGMA_SAVE,
+            t_max=SIGMA_T_MAX,
+            warn=False,
+        )
+        return jnp.mean(((res.radius - target_radius) / SIGMA_R0) ** 2)
+
+    @eqx.filter_jit
+    def loss_fn(p: NeuralProperty):
+        return jnp.mean(
+            jax.vmap(lambda pr, tr: _one_loss(p, pr, tr))(pressures, targets)
+        )
+
+    @eqx.filter_jit
+    def step_fn(p: NeuralProperty, state):
+        loss, grads = eqx.filter_value_and_grad(loss_fn)(p)
+        grad_leaves = jax.tree_util.tree_leaves(eqx.filter(grads, eqx.is_inexact_array))
+        ok = jnp.isfinite(loss) & jnp.all(
+            jnp.asarray([jnp.all(jnp.isfinite(g)) for g in grad_leaves])
+        )
+        updates, next_state = opt.update(
+            grads, state, eqx.filter(p, eqx.is_inexact_array)
+        )
+        next_p = eqx.apply_updates(p, updates)
+        return (
+            jax.lax.cond(ok, lambda: next_p, lambda: p),
+            jax.lax.cond(ok, lambda: next_state, lambda: state),
+            loss,
+            ok,
+        )
+
+    snapshots: dict[int, NeuralProperty] = {0: params}
+    losses: list[float] = []
+    num_rejected = 0
 
     t0 = time.perf_counter()
-    fit = fit_parameters(
-        lambda sigma, c: _shell_model(sigma, c["pressure"]),
-        NeuralProperty(net=net),
-        conditions=conditions,
-        loss_fn=lambda res, c: normalised_mse_radius(res.radius, c["radius"], SIGMA_R0),
-        optimizer=optax.adam(0.01),
-        n_steps=n_steps,
-        save_spec=SIGMA_SAVE,
-        t_max=SIGMA_T_MAX,
-        step_callback=record,
-        log_every=0,
-    )
+    for step in range(1, n_steps + 1):
+        params, opt_state, loss, ok = step_fn(params, opt_state)
+        losses.append(float(loss))
+        if not bool(ok):
+            num_rejected += 1
+        if step in snap_steps:
+            snapshots[step] = params
+    losses.append(float(loss_fn(params)))
     print(
         f"  {n_steps} steps in {time.perf_counter() - t0:.0f} s: loss {losses[0]:.2e} -> "
-        f"{losses[-1]:.2e}, {fit.num_rejected} rejected"
+        f"{losses[-1]:.2e}, {num_rejected} rejected"
     )
 
     steps = sorted(snapshots)

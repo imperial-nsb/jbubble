@@ -15,7 +15,7 @@ Every code block on this page runs as written, in order.
 | `dt0` | `1e-9` | First step size [s] |
 | `max_steps` | `100_000` | Step limit per solve, accepted and rejected steps together |
 
-`Dopri5` needs about 60 to 100 steps per driving period for a microbubble in water, so the step limit covers about a thousand periods. To pass other settings, give `run_simulation`, [`solve_eom`][jbubble.solver.solve_eom], or [`fit_parameters`][jbubble.fitting.fit_parameters] a `config`:
+`Dopri5` needs about 60 to 100 steps per driving period for a microbubble in water, so the step limit covers about a thousand periods. To pass other settings, give `run_simulation` or [`solve_eom`][jbubble.solver.solve_eom] a `config`:
 
 ```python
 import diffrax
@@ -113,7 +113,7 @@ To change the tolerances of the stiff configuration, call `stiff` with new value
 
 ## Gradients and adjoints
 
-`jax.grad` differentiates through the solver. The `adjoint` argument of `run_simulation`, `solve_eom`, and `fit_parameters` sets how:
+`jax.grad` differentiates through the solver. The `adjoint` argument of `run_simulation` and `solve_eom` sets how:
 
 | Adjoint | Use it for |
 |---|---|

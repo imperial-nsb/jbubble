@@ -7,7 +7,6 @@
 import os
 import time
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
@@ -19,7 +18,6 @@ from jbubble.bubble.eom import KellerMiksis
 from jbubble.bubble.gas import PolytropicGas
 from jbubble.bubble.medium import NewtonianMedium
 from jbubble.bubble.shell import NoShell
-from jbubble.fitting import Parameter, unwrap
 from jbubble.pulse import HannEnvelope, ToneBurst
 from jbubble.pulse.shapes import Sine
 from jbubble.utils import GridSweep
@@ -180,41 +178,52 @@ print(
 )
 
 # %% [markdown]
-# The climb starts from a poor guess, a 4.2 µm bubble at 2.7 MHz, far up the flat shoulder of the map. Each [`Parameter`](https://imperial-nsb.github.io/jbubble/api/fitting/#jbubble.fitting.Parameter) keeps its value inside the map's range. The optimiser updates an unconstrained coordinate of order one, and [`unwrap`](https://imperial-nsb.github.io/jbubble/api/fitting/#jbubble.fitting.unwrap) turns it back into physical units, so one learning rate suits both a frequency in hertz and a radius in metres. `eqx.partition` separates the arrays that the optimiser updates from the bounds, which stay fixed.
+# The climb starts from a poor guess, a 4.2 µm bubble at 2.7 MHz, far up the flat shoulder of the map. A sigmoid coordinate keeps both values inside the map's range and scales them to order one, so one learning rate suits both a frequency in hertz and a radius in metres.
+
 
 # %%
-start_point = {
-    "freq": Parameter(2.7e6, lower=F_RANGE[0], upper=F_RANGE[1]),
-    "R0": Parameter(4.2e-6, lower=R0_RANGE[0], upper=R0_RANGE[1]),
-}
-trainable, static = eqx.partition(start_point, eqx.is_inexact_array)
+def to_physical(u):
+    s = jax.nn.sigmoid(u)
+    return (
+        F_RANGE[0] + (F_RANGE[1] - F_RANGE[0]) * s[0],
+        R0_RANGE[0] + (R0_RANGE[1] - R0_RANGE[0]) * s[1],
+    )
+
+
+def from_physical(freq, r0):
+    zf = (freq - F_RANGE[0]) / (F_RANGE[1] - F_RANGE[0])
+    zr = (r0 - R0_RANGE[0]) / (R0_RANGE[1] - R0_RANGE[0])
+    return jnp.log(jnp.array([zf / (1.0 - zf), zr / (1.0 - zr)]))
+
+
+u = from_physical(2.7e6, 4.2e-6)
 optimizer = optax.adam(0.1)
-opt_state = optimizer.init(trainable)
+opt_state = optimizer.init(u)
 
 
-def loss(trainable):
-    p = unwrap(eqx.combine(trainable, static))
-    return -objective(p["freq"], p["R0"])  # optimisers minimise
+def loss(u):
+    freq, r0 = to_physical(u)
+    return -objective(freq, r0)  # optimisers minimise
 
 
-@eqx.filter_jit
-def step(trainable, opt_state):
-    value, grads = jax.value_and_grad(loss)(trainable)
-    updates, opt_state = optimizer.update(grads, opt_state, trainable)
-    return eqx.apply_updates(trainable, updates), opt_state, -value
+@jax.jit
+def step(u, opt_state):
+    value, grads = jax.value_and_grad(loss)(u)
+    updates, opt_state = optimizer.update(grads, opt_state, u)
+    return optax.apply_updates(u, updates), opt_state, -value
 
 
 n_steps = 20 if QUICK else 60
 path, history = [], []
 start = time.perf_counter()
 for _ in range(n_steps):
-    p = unwrap(eqx.combine(trainable, static))
-    path.append((float(p["freq"]), float(p["R0"])))
-    trainable, opt_state, value = step(trainable, opt_state)
+    freq, r0 = to_physical(u)
+    path.append((float(freq), float(r0)))
+    u, opt_state, value = step(u, opt_state)
     history.append(float(value))
-p = unwrap(eqx.combine(trainable, static))
-path.append((float(p["freq"]), float(p["R0"])))
-final = float(objective(p["freq"], p["R0"]))
+freq, r0 = to_physical(u)
+path.append((float(freq), float(r0)))
+final = float(objective(freq, r0))
 path = np.array(path)
 
 print(f"{n_steps} optax steps in {time.perf_counter() - start:.1f} s")
@@ -273,4 +282,4 @@ plt.show()
 # %% [markdown]
 # The objective barely changes for the first 20 steps, yet the path crosses the flat shoulder of the map at a steady pace: Adam divides each step by the recent size of the gradient, so even a tiny gradient moves it. The path then turns along the ridge and reaches the peak after a few dozen simulations and their gradients, whereas the map needs one simulation per grid point. With a constant learning rate, Adam keeps oscillating slightly about the peak; a decaying learning rate, such as `optax.cosine_decay_schedule`, settles it.
 #
-# To fit model parameters to measured data instead of maximising a response, use [`fit_parameters`](https://imperial-nsb.github.io/jbubble/api/fitting/#jbubble.fitting.fit_parameters), which wraps this loop and retries failed steps. Examples 10 and 11 use it.
+# Example 10 trains a neural shell law across multiple pressures with `eqx.filter_value_and_grad` and `optax`. For full parameter estimation and identifiability workflows built on `jbubble`, see the companion `bubfit` library.

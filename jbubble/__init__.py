@@ -3,10 +3,8 @@
 The package root exports only the top-level orchestration API:
 [`run_simulation`][jbubble.simulation.run_simulation],
 [`solve_eom`][jbubble.solver.solve_eom],
-[`SaveSpec`][jbubble.solver.SaveSpec],
-[`SolverConfig`][jbubble.solver.SolverConfig],
-[`fit_parameters`][jbubble.fitting.fit_parameters], and
-[`FitResult`][jbubble.fitting.FitResult]. Import model classes from their
+[`SaveSpec`][jbubble.solver.SaveSpec], and
+[`SolverConfig`][jbubble.solver.SolverConfig]. Import model classes from their
 subpackages, such as `jbubble.bubble.eom` and `jbubble.pulse`.
 """
 
@@ -23,7 +21,6 @@ except PackageNotFoundError:  # source tree on sys.path without an install
 jax.config.update("jax_enable_x64", True)
 
 # For convenience, expose key simulation entry points
-from .fitting import FitResult, fit_parameters
 from .simulation import run_simulation
 from .solver import SaveSpec, SolverConfig, solve_eom
 
@@ -33,6 +30,4 @@ __all__ = [
     "SaveSpec",
     "SolverConfig",
     "solve_eom",
-    "fit_parameters",
-    "FitResult",
 ]

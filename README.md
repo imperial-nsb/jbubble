@@ -37,7 +37,7 @@
 
 <p align="center"><sub>
   A neural network learns a lipid shell's surface tension law from radius curves, against the true Marmottant law.
-  See <a href="https://imperial-nsb.github.io/jbubble/examples/11_learn_shell_law/">example 11: learn a shell law</a>.
+  See <a href="https://imperial-nsb.github.io/jbubble/examples/10_learn_shell_law/">example 10: learn a shell law</a>.
 </sub></p>
 
 > **Beta.** `jbubble` 0.2 is a beta release, and its APIs may still change between minor releases without a deprecation period. To use jbubble in your research or to contribute, get in touch by [opening an issue](https://github.com/imperial-nsb/jbubble/issues).
@@ -50,7 +50,7 @@ jbubble is developed by the [Noninvasive Surgery & Biopsy Laboratory](https://ww
 
 - **Compiled simulations.** `jax.jit` compiles a model once. Later calls with new parameter values reuse the compiled solver.
 - **Batched sweeps.** `jax.vmap` simulates multiple bubble-pulse configurations in one call, and `GridSweep` provides a convenient utility for parameter sweeps.
-- **Gradients and fitting.** `jax.grad` gives the derivative of any output with respect to any model parameter. `fit_parameters` is a utility that fits parameters to measured radius curves or emission signals with [optax](https://github.com/google-deepmind/optax), with bounds and necessary scaling.
+- **Gradients and optimisation.** `jax.grad` and `jax.jacfwd` differentiate any output with respect to any model or pulse parameter straight through the ODE solve, so `jbubble` plugs directly into JAX optimisers such as [optax](https://github.com/google-deepmind/optax) — and the companion `bubfit` library for bounded fitting and identifiability analysis.
 - **Composable physics.** Multiple equations of motion are provided (Rayleigh-Plesset, Keller-Miksis, ...), which are composed with gas, shell, and medium laws, for a wide range of easily configurable modelling options.
 - **Neural components.** Replace a physical law, such as the shell's surface tension, with a `NeuralProperty`, or the drive with a `NeuralPulse`, and train it from data or some desired criteria using gradients.
 - **Acoustic emission.** Compute the pressure that the bubble radiates to a field point with an incompressible or a quasi-acoustic monopole model.
@@ -69,7 +69,7 @@ Or add it to a [uv](https://docs.astral.sh/uv/) project:
 uv add jbubble
 ```
 
-jbubble needs Python 3.12 or later, and installs the CPU build of JAX. The optional `examples` extra installs Matplotlib, for the example scripts and the jbubble figure styles. To install it, run `pip install "jbubble[examples]"`. For GPU support, conda, or a development install, see the [installation guide](https://imperial-nsb.github.io/jbubble/guide/installation/).
+jbubble needs Python 3.12 or later, and installs the CPU build of JAX. The optional `examples` extra installs Matplotlib and Optax, for the example scripts and the jbubble figure styles. To install it, run `pip install "jbubble[examples]"`. For GPU support, conda, or a development install, see the [installation guide](https://imperial-nsb.github.io/jbubble/guide/installation/).
 
 ## Quick start
 
@@ -108,8 +108,8 @@ To build the same model from a gas, a shell, and a medium, read the [quickstart 
 
 The documentation lives at **[imperial-nsb.github.io/jbubble](https://imperial-nsb.github.io/jbubble/)**:
 
-- The [example gallery](https://imperial-nsb.github.io/jbubble/examples/) has 11 runnable examples, from a first simulation to learning a shell law, each with an Open in Colab button.
-- The guide covers [installation](https://imperial-nsb.github.io/jbubble/guide/installation/), a [quickstart](https://imperial-nsb.github.io/jbubble/guide/quickstart/), [bubble models](https://imperial-nsb.github.io/jbubble/guide/bubble_models/), [pulse shapes](https://imperial-nsb.github.io/jbubble/guide/pulse_shapes/), [solvers and stiffness](https://imperial-nsb.github.io/jbubble/guide/solvers/), [parameter sweeps](https://imperial-nsb.github.io/jbubble/guide/sweeps/), [fitting model parameters to data](https://imperial-nsb.github.io/jbubble/guide/fitting/), and [JAX tips](https://imperial-nsb.github.io/jbubble/guide/jax_tips/).
+- The [example gallery](https://imperial-nsb.github.io/jbubble/examples/) has 10 runnable examples, from a first simulation to learning a shell law, each with an Open in Colab button.
+- The guide covers [installation](https://imperial-nsb.github.io/jbubble/guide/installation/), a [quickstart](https://imperial-nsb.github.io/jbubble/guide/quickstart/), [bubble models](https://imperial-nsb.github.io/jbubble/guide/bubble_models/), [pulse shapes](https://imperial-nsb.github.io/jbubble/guide/pulse_shapes/), [solvers and stiffness](https://imperial-nsb.github.io/jbubble/guide/solvers/), [parameter sweeps](https://imperial-nsb.github.io/jbubble/guide/sweeps/), and [JAX tips](https://imperial-nsb.github.io/jbubble/guide/jax_tips/).
 - The [API reference](https://imperial-nsb.github.io/jbubble/api/) documents every public class and function.
 
 For the changes in each release, see the [changelog](https://github.com/imperial-nsb/jbubble/blob/main/CHANGELOG.md). For planned features, see the [roadmap](https://github.com/imperial-nsb/jbubble/blob/main/ROADMAP.md).

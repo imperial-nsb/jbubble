@@ -567,7 +567,6 @@ dependencies = [
     { name = "jaxlib" },
     { name = "lineax" },
     { name = "numpy" },
-    { name = "optax" },
     { name = "optimistix" },
     { name = "tqdm" },
 ]
@@ -575,12 +574,14 @@ dependencies = [
 [package.optional-dependencies]
 examples = [
     { name = "matplotlib" },
+    { name = "optax" },
 ]
 
 [package.dev-dependencies]
 assets = [
     { name = "imageio-ffmpeg" },
     { name = "matplotlib" },
+    { name = "optax" },
 ]
 dev = [
     { name = "jbubble", extra = ["examples"] },
@@ -626,7 +627,7 @@ requires-dist = [
     { name = "lineax", specifier = ">=0.1.0" },
     { name = "matplotlib", marker = "extra == 'examples'", specifier = ">=3.9.2" },
     { name = "numpy", specifier = ">=2.2" },
-    { name = "optax", specifier = ">=0.2.3" },
+    { name = "optax", marker = "extra == 'examples'", specifier = ">=0.2.3" },
     { name = "optimistix", specifier = ">=0.1.0" },
     { name = "tqdm", specifier = ">=4.65" },
 ]
@@ -636,6 +637,7 @@ provides-extras = ["examples"]
 assets = [
     { name = "imageio-ffmpeg", specifier = ">=0.6" },
     { name = "matplotlib", specifier = ">=3.9.2" },
+    { name = "optax", specifier = ">=0.2.3" },
 ]
 dev = [
     { name = "jbubble", extras = ["examples"] },
