@@ -128,6 +128,19 @@ class TestConvergenceWarning:
             warnings.simplefilter("error")
             run_simulation(simple_eom, sine_pulse, save_spec=SaveSpec(50), t_max=2e-6)
 
+    def test_warn_false_suppresses_warning_eagerly(self, simple_eom, sine_pulse):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            result = run_simulation(
+                simple_eom,
+                sine_pulse,
+                save_spec=SaveSpec(50),
+                t_max=5e-6,
+                config=SolverConfig(max_steps=1),
+                warn=False,
+            )
+        assert not bool(result.converged)
+
 
 class TestInitialState:
     def test_partial_state0_is_filled_from_the_eom(self, simple_eom, sine_pulse):

@@ -28,6 +28,9 @@ Rd = result.radial_velocity  # shape (N,) — wall velocity [m/s]
 Rdd = result.radial_acceleration  # shape (N,) — wall acceleration [m/s²]
 pac = result.driving_pressure  # shape (N,) — acoustic pressure [Pa]
 
+# Smooth output-side interpolation on arbitrary timestamps
+R_obs = result.sample_radius(ts, t_shift=0.0)
+
 # Full state and derivatives
 state = result.state  # BubbleState with shape-(N,) arrays
 state_dot = result.state_dot  # BubbleState time derivatives

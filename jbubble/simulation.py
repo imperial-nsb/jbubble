@@ -177,6 +177,7 @@ def _simulate(
     config: SolverConfig | None = None,
     adjoint: diffrax.AbstractAdjoint | None = None,
     progress: bool = False,
+    warn: bool = True,
 ) -> SimulationResult:
     """Solve and post-process, without the non-convergence warning.
 
@@ -218,6 +219,7 @@ def run_simulation(
     config: SolverConfig | None = None,
     adjoint: diffrax.AbstractAdjoint | None = None,
     progress: bool = False,
+    warn: bool = True,
 ) -> SimulationResult:
     """Run a simulation and return the results in SI units.
 
@@ -258,6 +260,9 @@ def run_simulation(
         to use `jax.jacfwd`.
     progress : bool
         Whether to show a text progress meter. Default: `False`.
+    warn : bool
+        Whether to warn when an eager solve does not converge. Set to `False`
+        when the caller checks `result.converged` itself. Default: `True`.
 
     Returns
     -------
@@ -283,7 +288,7 @@ def run_simulation(
     )
 
     converged = result.converged
-    if not isinstance(converged, Tracer) and not bool(jnp.all(converged)):
+    if warn and not isinstance(converged, Tracer) and not bool(jnp.all(converged)):
         warnings.warn(
             "ODE solver did not converge, so the trajectory is incomplete: "
             "samples after the failure are inf. Check `result.converged`. "
